@@ -53,9 +53,13 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
 
 import numpy as np
+from _bidir_session import (
+    BidirAdapterUnavailable,
+    BidirSession,
+    select_bidir_adapter,
+)
 from _fallback_select import SYMBOL_RATE_KEYS, symbol_rate_hz_of
 from _recorder import StreamRecorder
 from _soapy_tx import BurstResult, to_cs16
@@ -470,40 +474,9 @@ def demod_capture(iq: np.ndarray, sample_rate: float, params: dict[str, object])
 # ----------------------------------------------------------------------
 
 
-class BidirIo(Protocol):
-    def rx_chunks(self) -> Iterator[np.ndarray]:
-        """Blocking generator of complex64 downlink chunks; ends (StopIteration) on source EOF."""
-        ...
-
-    def transmit_burst(
-        self,
-        cs16: np.ndarray,
-        *,
-        on_first_accept: Callable[[], None] | None = None,
-        should_abort: Callable[[], bool] | None = None,
-    ) -> BurstResult:
-        """Send one uplink burst. ``cs16`` is the FINAL flat CS16 buffer built entirely
-        pre-key (3a) — Doppler applied, resampled, packed — so this call does NO DSP and
-        NO large allocation; it only opens the TX stream and writes. Returns the shared
-        transport's BurstResult (accepted count + explicit outcome — R-16).
-        ``on_first_accept`` fires when the sink provably takes samples; ``should_abort``
-        is polled between chunks so a pass stop cancels an in-flight burst
-        (outcome="cancelled") instead of radiating it to completion. Pauses RX internally
-        if the underlying device is shared (so RX and TX never touch it concurrently).
-
-        HARDWARE-SAFETY EXTENSION (2026-07-15): a shared-device burst leaves RX
-        STOPPED on return. It is resumed only by :meth:`resume_rx` — gs-client's
-        explicit post-burst handshake, sent after the PA is proven quiet and the
-        external T/R switch is back on RX with its settle observed."""
-        ...
-
-    def resume_rx(self) -> None:
-        """Re-activate the RX stream after a burst (the resume_rx handshake). Raises on
-        failure — the caller must fail the pass and leave RX stopped. No-op for I/O with
-        no shared device (bench/file, simulated)."""
-        ...
-
-    def close(self) -> None: ...
+# Backward-compatible annotation/import name for callers that already refer to
+# BidirIo. The implementation boundary now lives in _bidir_session.
+BidirIo = BidirSession
 
 
 class FileBidirIo:
@@ -519,6 +492,9 @@ class FileBidirIo:
         # Bench/file I/O runs at the modem rate — no resample — so the pre-key staging
         # upsamples by 1 (the staged buffer is already the final CS16 at this rate).
         self.tx_upsample_factor = 1
+        # Match the hardware-session contract explicitly. TxController shares this
+        # event with the session, while request_stop remains a no-op for finite files.
+        self.tx_active = threading.Event()
 
     def rx_chunks(self) -> Iterator[np.ndarray]:
         if not self._rx_path or not Path(self._rx_path).is_file():
@@ -559,6 +535,9 @@ class FileBidirIo:
         """Explicit SIMULATED resume: file I/O shares no device, so there is nothing to
         re-activate — but the handshake still round-trips so simulated missions exercise
         the production protocol without weakening it."""
+        return None
+
+    def request_stop(self) -> None:
         return None
 
     def close(self) -> None:
@@ -1077,14 +1056,51 @@ def _uplink_payload_from_cmd(cmd: dict[str, object], args, params: dict[str, obj
 # ----------------------------------------------------------------------
 
 
+class _FairwavesBidirAdapter:
+    """Adapter for the deployed SoapyXTRX/libxtrx Fairwaves session."""
+
+    adapter_id = "fairwaves-xtrx"
+    driver_key = "xtrx"
+    rf_capable = True
+
+    def open(self, args: object, params: dict[str, object]) -> BidirSession:
+        # Pass the original args object through. _SoapyBidirIo must receive the
+        # exact raw sdr_args selector and retain its proven construction order.
+        return _SoapyBidirIo(args, params)
+
+
+class _UnavailableLimeSuiteNgBidirAdapter:
+    """Reserved LimeSuiteNG boundary; intentionally advertises no RF capability."""
+
+    adapter_id = "limesdr-xtrx-limesuiteng"
+    driver_key = "limesuiteng"
+    rf_capable = False
+
+    def open(self, args: object, params: dict[str, object]) -> BidirSession:
+        del args, params
+        raise BidirAdapterUnavailable(
+            "driver=limesuiteng selected the LimeSuiteNG adapter, but Lime RF operation "
+            "is not implemented or qualified in this release"
+        )
+
+
+_FAIRWAVES_BIDIR_ADAPTER = _FairwavesBidirAdapter()
+_LIMESUITENG_BIDIR_ADAPTER = _UnavailableLimeSuiteNgBidirAdapter()
+
+
 def _open_bidir_io(args, params: dict[str, object]) -> BidirIo:
-    """File I/O for ``--sdr-args file:...`` (rx) / bench; otherwise a shared SoapySDR device."""
-    sdr_args = str(args.sdr_args or "")
-    if sdr_args.startswith("file:"):
-        rx = sdr_args[len("file:") :]
+    """Open file I/O or the exactly selected bidirectional hardware adapter."""
+    raw_sdr_args = args.sdr_args
+    if isinstance(raw_sdr_args, str) and raw_sdr_args.startswith("file:"):
+        rx = raw_sdr_args[len("file:") :]
         tx = str(getattr(args, "output_dir", "") or ".") + "/uplink_tx.cf32"
         return FileBidirIo(rx, tx)
-    return _SoapyBidirIo(args, params)  # pragma: no cover (needs hardware/SoapySDR)
+    adapter = select_bidir_adapter(
+        raw_sdr_args,
+        fairwaves=_FAIRWAVES_BIDIR_ADAPTER,
+        limesuiteng=_LIMESUITENG_BIDIR_ADAPTER,
+    )
+    return adapter.open(args, params)  # pragma: no cover (hardware adapter)
 
 
 class _SoapyBidirIo:  # pragma: no cover (needs hardware/SoapySDR)
