@@ -59,6 +59,7 @@ install(
 install(
   FILES
     apps/_spawn_contract.py
+    apps/_iq_contract.py               # hardware-neutral IQ source/sink/session contracts
     apps/_bidir_session.py            # bidirectional hardware adapter/session boundary
     apps/_soapy.py                   # SoapySDR gain/antenna config, shared by the GR engines
     apps/_soapy_tx.py                # shared soapy TX sink setup, imported by the TX apps

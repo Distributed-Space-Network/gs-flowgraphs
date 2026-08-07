@@ -11,32 +11,15 @@ otherwise normalizes the value that the selected adapter later receives.
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable, Iterator
-from typing import Any, Protocol
+from typing import Protocol
+
+from _iq_contract import IqDuplexSession
 
 
-class BidirSession(Protocol):
+class BidirSession(IqDuplexSession, Protocol):
     """Minimum lifecycle used by the bidirectional flowgraph."""
 
     tx_upsample_factor: int
-    tx_active: threading.Event
-
-    def rx_chunks(self) -> Iterator[Any]: ...
-
-    def transmit_burst(
-        self,
-        cs16: Any,
-        *,
-        on_first_accept: Callable[[], None] | None = None,
-        should_abort: Callable[[], bool] | None = None,
-    ) -> Any: ...
-
-    def resume_rx(self) -> None: ...
-
-    def request_stop(self) -> None: ...
-
-    def close(self) -> None: ...
 
 
 class BidirAdapter(Protocol):
