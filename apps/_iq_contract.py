@@ -36,12 +36,30 @@ class IqStreamContract:
     channel_count: int = 1
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.sample_rate_hz) or self.sample_rate_hz <= 0:
+        if not isinstance(self.direction, IqDirection):
+            raise ValueError("direction must be an IqDirection")
+        if not isinstance(self.sample_format, IqSampleFormat):
+            raise ValueError("sample_format must be an IqSampleFormat")
+        if (
+            isinstance(self.sample_rate_hz, bool)
+            or not isinstance(self.sample_rate_hz, (int, float))
+            or not math.isfinite(self.sample_rate_hz)
+            or self.sample_rate_hz <= 0
+        ):
             raise ValueError("sample_rate_hz must be finite and positive")
-        if not math.isfinite(self.center_frequency_hz) or self.center_frequency_hz < 0:
+        if (
+            isinstance(self.center_frequency_hz, bool)
+            or not isinstance(self.center_frequency_hz, (int, float))
+            or not math.isfinite(self.center_frequency_hz)
+            or self.center_frequency_hz < 0
+        ):
             raise ValueError("center_frequency_hz must be finite and non-negative")
-        if self.channel_count < 1:
-            raise ValueError("channel_count must be positive")
+        if (
+            not isinstance(self.channel_count, int)
+            or isinstance(self.channel_count, bool)
+            or self.channel_count < 1
+        ):
+            raise ValueError("channel_count must be a positive integer")
 
 
 @runtime_checkable

@@ -63,11 +63,18 @@ def test_stream_contract_is_immutable_and_explicit() -> None:
     [
         ("sample_rate_hz", 0.0),
         ("sample_rate_hz", float("nan")),
+        ("sample_rate_hz", True),
+        ("sample_rate_hz", "2000000"),
         ("center_frequency_hz", -1.0),
+        ("center_frequency_hz", False),
         ("channel_count", 0),
+        ("channel_count", True),
+        ("channel_count", 1.5),
+        ("direction", "rx"),
+        ("sample_format", "cf32"),
     ],
 )
-def test_invalid_stream_shapes_fail_before_an_adapter_opens(field: str, value: float) -> None:
+def test_invalid_stream_shapes_fail_before_an_adapter_opens(field: str, value: object) -> None:
     values = {
         "direction": IqDirection.TX,
         "sample_format": IqSampleFormat.CS16,
