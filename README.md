@@ -145,8 +145,8 @@ Reserved for later phases:
 
 * GNU Radio 3.10+ with Python bindings
 * ``gr-soapy`` (a.k.a. ``gnuradio-soapy`` on Debian/Ubuntu)
-* SoapySDR + at least one device module (``soapysdr-module-lms7`` for
-  LimeSDR-mini, ``soapysdr-module-xtrx`` for XTRX, etc.)
+* SoapySDR + the module for the exact hardware generation (``soapysdr-module-lms7`` for
+  LimeSDR Mini; ``soapysdr-module-xtrx``/``driver=xtrx`` only for the legacy Fairwaves XTRX)
 * For dev without real hardware: ``soapysdr-module-loopback``
 * **gr-satellites** (GPLv3) — the multi-mission decode engine (`satellite_rx.py`).
 * **Optional: gr-dvbs2rx** (GPLv3) — only for **DVB-S2/S2X** downlinks (the one core modulation
@@ -157,6 +157,14 @@ Install on Debian/Ubuntu::
 
     sudo apt install gnuradio gr-soapy soapysdr-tools \
         soapysdr-module-lms7 soapysdr-module-loopback python3-numpy
+
+The PCIe **LimeSDR XTRX** replacement uses the LimeSuiteNG Soapy plugin
+(``driver=limesuiteng``) and the ``limepcie`` kernel module; it is not driven by the legacy
+SoapyXTRX/libxtrx module above or by classic LimeSuite. Follow the LimeSuiteNG installation for the
+target distribution, then verify it with ``limeDevice`` and confirm that the paired
+``/dev/LimeXTRX<N>_control`` and ``/dev/LimeXTRX<N>_trx0`` nodes resolve to the same PCI BDF and
+physical slot. Production admission also requires the exact board/profile checks and physical
+Fairwaves rollback described in ``../docs/limesdr_multichannel_feasibility.md``.
 
 ## Install (staging, not compiling)
 
