@@ -25,7 +25,9 @@ import contextlib
 import itertools
 import json
 import logging
+import os
 import queue
+import stat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -67,6 +69,9 @@ def build_argparser(*, prog: str, description: str) -> argparse.ArgumentParser:
     p.add_argument("--data-socket", default="")
     p.add_argument("--output-dir", default="")
     p.add_argument("--params-file", default="")
+    # Station-owned DIFI endpoints and credential references live in a private
+    # plan file.  The argv contains only this local path, never those values.
+    p.add_argument("--difi-plan", default="")
     # Pre-demod IQ capture (gs-client [recording]). When set, the engine taps the SDR
     # stream before demod and writes capture artifacts into --output-dir.
     p.add_argument("--record-iq", action="store_true")
@@ -82,6 +87,65 @@ def build_argparser(*, prog: str, description: str) -> argparse.ArgumentParser:
     p.add_argument("--orbitd-handle", default="")
     p.add_argument("--doppler-poll-hz", type=float, default=25.0)
     return p
+
+
+_MAX_DIFI_PLAN_BYTES = 256 * 1024
+
+
+def load_difi_plan(path_value: str) -> dict[str, object] | None:
+    """Load the optional private DIFI plan with a bounded fail-closed contract.
+
+    Profile semantics are validated by ``gs-client`` and later by the DIFI
+    runtime adapter.  This boundary protects every flowgraph app from an
+    oversized, non-object, substituted, or accidentally public handoff file.
+    """
+
+    if not path_value:
+        return None
+    path = os.path.abspath(path_value)
+    path_info = os.lstat(path)
+    if not stat.S_ISREG(path_info.st_mode):
+        raise ValueError("DIFI plan must be a regular file")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("DIFI plan must be a regular file")
+        if (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise ValueError("DIFI plan changed while it was being opened")
+        if info.st_size > _MAX_DIFI_PLAN_BYTES:
+            raise ValueError("DIFI plan exceeds the 256 KiB limit")
+        if os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600:
+            raise PermissionError("DIFI plan permissions must be exactly 0600")
+        raw = stream.read(_MAX_DIFI_PLAN_BYTES + 1)
+    if len(raw) > _MAX_DIFI_PLAN_BYTES:
+        raise ValueError("DIFI plan exceeds the 256 KiB limit")
+    try:
+        value = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("DIFI plan is not valid UTF-8 JSON") from exc
+    if not isinstance(value, dict):
+        raise ValueError("DIFI plan must be a JSON object")
+    if value.get("schema") != "gs-difi-runtime-plan-v1":
+        raise ValueError("unsupported DIFI plan schema")
+    expected_keys = {
+        "schema",
+        "session_id",
+        "iq_source",
+        "source_profile_id",
+        "sink_profile_ids",
+        "profiles",
+    }
+    if set(value) != expected_keys:
+        raise ValueError("DIFI plan has unknown or missing fields")
+    if not isinstance(value["profiles"], list) or len(value["profiles"]) > 17:
+        raise ValueError("DIFI plan profiles must be a bounded list")
+    return value
 
 
 # ----------------------------------------------------------------------
@@ -225,10 +289,8 @@ class SpawnSockets:
 
     async def aclose(self) -> None:
         for w in (self.control_writer, self.status_writer, self.data_writer):
-            try:
+            with contextlib.suppress(Exception):
                 w.close()
-            except Exception:
-                pass
 
 
 async def connect_spawn_sockets(args: argparse.Namespace) -> SpawnSockets:
