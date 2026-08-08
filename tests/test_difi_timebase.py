@@ -134,6 +134,14 @@ def test_epoch_table_rejects_overlap_and_missing_epoch() -> None:
             _NOW,
             (EpochSegment(TimestampType.POSIX, 0, 10, 0),),
         )
+
+
+def test_epoch_table_rejects_unbounded_segments_and_offsets() -> None:
+    segment = EpochSegment(TimestampType.POSIX, 0, 1, 0)
+    with pytest.raises(DifiTimeError, match="bounded immutable"):
+        EpochOffsetTable("too-many", _NOW, (segment,) * 1_025)
+    with pytest.raises(DifiTimeError, match="arithmetic bound"):
+        EpochSegment(TimestampType.UTC, 0, 1, (1 << 40) + 1)
     with pytest.raises(DifiTimeError, match="overlap"):
         EpochOffsetTable(
             "bad",

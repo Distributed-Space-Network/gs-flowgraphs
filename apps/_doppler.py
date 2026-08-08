@@ -209,7 +209,7 @@ class OrbitdDopplerSource:
             if obj["handle"] != self._handle or obj["clamped"] is not False:
                 raise ValueError("mismatched handle or clamped ephemeris")
             rr = float(obj["sample"]["range_rate_mps"])
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, OverflowError):
             self._note_failure(
                 f"gs-orbitd ephem_at returned no usable sample (reply={reply[:200]!r}). A "
                 f"gs-orbitd older than the ephem_at op (Doppler v2) answers this with an error "
@@ -295,7 +295,7 @@ def _has_disciplined_daemon_time(reply: object, *, max_fix_age_s: float) -> bool
         if isinstance(sample_time_raw, bool):
             return False
         sample_time = float(sample_time_raw)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False
     return (
         math.isfinite(offset)

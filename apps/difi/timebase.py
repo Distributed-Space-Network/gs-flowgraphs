@@ -31,6 +31,8 @@ _VALID_DATA_VALUE = 1 << 18
 _REFERENCE_LOCK_VALUE = 1 << 17
 _MAX_SAMPLE_RATE_HZ = 100_000_000_000
 _MAX_RATE_DENOMINATOR = 1 << 20
+_MAX_EPOCH_SEGMENTS = 1_024
+_MAX_COMMON_OFFSET_SECONDS = 1 << 40
 
 
 class DifiTimeError(ValueError):
@@ -139,6 +141,8 @@ class EpochSegment:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool):
                 raise DifiTimeError(f"{name} must be an integer")
+        if abs(self.common_offset_seconds) > _MAX_COMMON_OFFSET_SECONDS:
+            raise DifiTimeError("common epoch offset exceeds the configured arithmetic bound")
         if not 0 <= self.start_seconds < self.end_seconds <= 1 << 32:
             raise DifiTimeError("epoch segment must be a nonempty 32-bit half-open interval")
 
@@ -160,8 +164,12 @@ class EpochOffsetTable:
             or self.valid_until_posix_seconds < 0
         ):
             raise DifiTimeError("epoch table validity must be non-negative POSIX seconds")
-        if not isinstance(self.segments, tuple) or not self.segments:
-            raise DifiTimeError("epoch table requires immutable segments")
+        if (
+            not isinstance(self.segments, tuple)
+            or not self.segments
+            or len(self.segments) > _MAX_EPOCH_SEGMENTS
+        ):
+            raise DifiTimeError("epoch table requires a bounded immutable segment tuple")
         by_kind: dict[TimestampType, list[EpochSegment]] = {}
         for segment in self.segments:
             if not isinstance(segment, EpochSegment):

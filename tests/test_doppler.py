@@ -228,6 +228,38 @@ def test_strict_difi_doppler_forbids_unproved_push_fallback() -> None:
     asyncio.run(run())
 
 
+def test_strict_difi_doppler_rejects_absurd_integer_evidence_without_raising() -> None:
+    async def run() -> float | None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            request = json.loads(await reader.readline())
+            reply = {
+                "handle": request["handle"],
+                "sample": {"range_rate_mps": 1.0, "t_unix_s": 10**400},
+                "clamped": False,
+                "time_source": "daemon",
+                "time": {
+                    "offset_s": 10**400,
+                    "quality": "GPS",
+                    "locked": True,
+                    "fix_age_s": 0.0,
+                },
+            }
+            writer.write((json.dumps(reply) + "\n").encode())
+            await writer.drain()
+
+        server, port = await _serve(handle)
+        source = OrbitdDopplerSource(
+            "127.0.0.1", port, "p-1", 401_000_000.0, require_disciplined_time=True
+        )
+        try:
+            return await source.read_offset_hz()
+        finally:
+            await source.aclose()
+            await _shutdown(server)
+
+    assert asyncio.run(run()) is None
+
+
 def test_orbitd_source_returns_none_when_unreachable() -> None:
     async def run() -> float | None:
         # nothing listening on this port
