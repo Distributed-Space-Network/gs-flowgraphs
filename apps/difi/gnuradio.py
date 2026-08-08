@@ -187,6 +187,10 @@ class IqStreamDescriptor:
             raise DifiIqError("center_frequency_hz exceeds the selected DIFI context range")
         if self.bandwidth_hz > self.sample_rate_hz:
             raise DifiIqError("bandwidth_hz must not exceed sample_rate_hz")
+        for name in ("sample_rate_hz", "center_frequency_hz", "bandwidth_hz"):
+            value = float(getattr(self, name))
+            if int(value * (1 << 20)) / float(1 << 20) != value:
+                raise DifiIqError(f"{name} is not exactly representable in DIFI Q44.20")
         if len(self.profile_hash) != 64:
             raise DifiIqError("profile_hash must be a SHA-256 hexadecimal digest")
         try:

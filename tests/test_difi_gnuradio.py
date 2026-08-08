@@ -163,6 +163,8 @@ def test_descriptor_rejects_mismatch_and_double_doppler() -> None:
     )
     with pytest.raises(DifiIqError, match="twice"):
         require_descriptor_match(doppler_descriptor, doppler_descriptor, local_doppler_applied=True)
+    with pytest.raises(DifiIqError, match="representable"):
+        replace(descriptor, bandwidth_hz=200_000.1)
 
 
 def test_distinct_endpoint_profiles_can_share_one_exact_iq_semantics() -> None:
