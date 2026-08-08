@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 
-from .codec import DataPacket, StandardContextPacket, Timestamp, VersionContextPacket
+from .codec import DataPacket, StandardContextPacket, Timestamp, TimestampType, VersionContextPacket
 from .transport import ReceivedPacket, StreamKey, UdpPeer
 
 _PICOSECONDS_PER_SECOND = 1_000_000_000_000
@@ -91,6 +91,7 @@ class StreamEvent:
     generation: int
     output_sample_offset: int
     source_timestamp_ps: int | None
+    source_timestamp_kind: TimestampType | None = None
     missing_samples: int | None = None
     missing_packets: int | None = None
     context_hash: str | None = None
@@ -101,6 +102,7 @@ class StreamEvent:
 class AcceptedSamples:
     payload: bytes
     sample_count: int
+    sample_rate_hz: float
     output_sample_offset: int
     source_timestamp: Timestamp
     generation: int
@@ -239,6 +241,7 @@ class DifiStreamState:
                 self._event(
                     StreamEventKind.VERSION,
                     _timestamp_ps(packet.timestamp),
+                    source_timestamp_kind=packet.timestamp.kind,
                     detail=f"version context {packet.year}/{packet.day_of_year} r{packet.revision}",
                 ),
             )
@@ -321,6 +324,7 @@ class DifiStreamState:
             return self._event(
                 StreamEventKind.DATA_WITHOUT_CONTEXT,
                 _timestamp_ps(packet.timestamp),
+                source_timestamp_kind=packet.timestamp.kind,
                 detail="data rejected before matching context",
             )
         age = received_at - self._context_received_monotonic
@@ -335,6 +339,7 @@ class DifiStreamState:
             return self._event(
                 StreamEventKind.CONTEXT_EXPIRED,
                 _timestamp_ps(packet.timestamp),
+                source_timestamp_kind=packet.timestamp.kind,
                 context_hash=expired_hash,
                 detail="data rejected after context freshness expired",
             )
@@ -343,6 +348,7 @@ class DifiStreamState:
             return self._event(
                 StreamEventKind.DATA_WITHOUT_CONTEXT,
                 _timestamp_ps(packet.timestamp),
+                source_timestamp_kind=packet.timestamp.kind,
                 detail="data timestamp predates context effectivity",
             )
         return None
@@ -350,7 +356,10 @@ class DifiStreamState:
     def _reject_ambiguous(self, packet: DataPacket, detail: str) -> StreamUpdate:
         self._generation += 1
         event = self._event(
-            StreamEventKind.AMBIGUOUS, _timestamp_ps(packet.timestamp), detail=detail
+            StreamEventKind.AMBIGUOUS,
+            _timestamp_ps(packet.timestamp),
+            source_timestamp_kind=packet.timestamp.kind,
+            detail=detail,
         )
         self._clear_continuity(clear_buffer=True)
         return StreamUpdate(events=(event,))
@@ -409,6 +418,7 @@ class DifiStreamState:
         sample = AcceptedSamples(
             payload=packet.payload,
             sample_count=sample_count,
+            sample_rate_hz=self._context.sample_rate_hz,
             output_sample_offset=self._output_sample_offset,
             source_timestamp=packet.timestamp,
             generation=self._generation,
@@ -464,18 +474,22 @@ class DifiStreamState:
         kind: StreamEventKind,
         source_timestamp_ps: int | None,
         *,
+        source_timestamp_kind: TimestampType | None = None,
         missing_samples: int | None = None,
         missing_packets: int | None = None,
         context_hash: str | None = None,
         detail: str = "",
     ) -> StreamEvent:
         self._event_order += 1
+        if source_timestamp_kind is None and source_timestamp_ps is not None and self._context:
+            source_timestamp_kind = self._context.timestamp.kind
         return StreamEvent(
             order=self._event_order,
             kind=kind,
             generation=self._generation,
             output_sample_offset=self._output_sample_offset,
             source_timestamp_ps=source_timestamp_ps,
+            source_timestamp_kind=source_timestamp_kind,
             missing_samples=missing_samples,
             missing_packets=missing_packets,
             context_hash=context_hash if context_hash is not None else self._context_hash,
