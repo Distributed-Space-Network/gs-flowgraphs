@@ -4,6 +4,7 @@ No GNU Radio: the module is stdlib-only, so the conversion, source selection, th
 NDJSON poll (against fake asyncio servers), reconnect-on-drop, and the poll loop are all exercised
 here. Async bits run via ``asyncio.run`` so no pytest-asyncio config is needed.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -73,14 +74,19 @@ def _orbitd_handler(range_rate_mps: float):
             reply = {
                 "handle": req["handle"],
                 "sample": {
-                    "t_unix_s": req.get("t_unix_s", 0.0), "az_deg": 0.0, "el_deg": 0.0,
-                    "az_rate_dps": 0.0, "el_rate_dps": 0.0, "range_m": 0.0,
+                    "t_unix_s": req.get("t_unix_s", 0.0),
+                    "az_deg": 0.0,
+                    "el_deg": 0.0,
+                    "az_rate_dps": 0.0,
+                    "el_rate_dps": 0.0,
+                    "range_m": 0.0,
                     "range_rate_mps": range_rate_mps,
                 },
                 "clamped": False,
             }
             writer.write((json.dumps(reply) + "\n").encode())
             await writer.drain()
+
     return handle
 
 
@@ -110,9 +116,19 @@ def test_orbitd_source_omits_t_unix_s_by_default() -> None:
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             line = await reader.readline()
             seen["req"] = json.loads(line)
-            reply = {"handle": "p-1", "sample": {
-                "t_unix_s": 0.0, "az_deg": 0.0, "el_deg": 0.0, "az_rate_dps": 0.0,
-                "el_rate_dps": 0.0, "range_m": 0.0, "range_rate_mps": 100.0}, "clamped": False}
+            reply = {
+                "handle": "p-1",
+                "sample": {
+                    "t_unix_s": 0.0,
+                    "az_deg": 0.0,
+                    "el_deg": 0.0,
+                    "az_rate_dps": 0.0,
+                    "el_rate_dps": 0.0,
+                    "range_m": 0.0,
+                    "range_rate_mps": 100.0,
+                },
+                "clamped": False,
+            }
             writer.write((json.dumps(reply) + "\n").encode())
             await writer.drain()
 
@@ -128,6 +144,88 @@ def test_orbitd_source_omits_t_unix_s_by_default() -> None:
     req = asyncio.run(run())
     assert req["op"] == "ephem_at" and req["handle"] == "p-1"
     assert "t_unix_s" not in req  # omitted -> daemon uses its disciplined clock
+
+
+def test_strict_difi_doppler_requires_disciplined_daemon_time_evidence() -> None:
+    async def run() -> float | None:
+        # An older daemon can return a valid ephemeris but cannot prove which
+        # disciplined clock indexed it. Strict DIFI use must fail closed.
+        server, port = await _serve(_orbitd_handler(range_rate_mps=2000.0))
+        try:
+            src = OrbitdDopplerSource(
+                "127.0.0.1",
+                port,
+                "p-1",
+                401_000_000.0,
+                require_disciplined_time=True,
+            )
+            return await src.read_offset_hz()
+        finally:
+            await src.aclose()
+            await _shutdown(server)
+
+    assert asyncio.run(run()) is None
+
+
+def test_strict_difi_doppler_accepts_fresh_gps_daemon_time_only() -> None:
+    async def run(locked: bool, fix_age_s: float | None) -> float | None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            request = json.loads(await reader.readline())
+            reply = {
+                "handle": request["handle"],
+                "sample": {"range_rate_mps": 2000.0, "t_unix_s": 123.0},
+                "clamped": False,
+                "time_source": "daemon",
+                "time": {
+                    "offset_s": -0.1,
+                    "quality": "GPS" if locked else "SYS",
+                    "locked": locked,
+                    "fix_age_s": fix_age_s,
+                },
+            }
+            writer.write((json.dumps(reply) + "\n").encode())
+            await writer.drain()
+
+        server, port = await _serve(handle)
+        src = OrbitdDopplerSource(
+            "127.0.0.1",
+            port,
+            "p-1",
+            401_000_000.0,
+            require_disciplined_time=True,
+        )
+        try:
+            return await src.read_offset_hz()
+        finally:
+            await src.aclose()
+            await _shutdown(server)
+
+    assert asyncio.run(run(False, None)) is None
+    assert asyncio.run(run(True, 30.001)) is None
+    assert asyncio.run(run(True, 0.25)) == pytest.approx(-401_000_000.0 * 2000.0 / _C)
+
+
+def test_strict_difi_doppler_forbids_unproved_push_fallback() -> None:
+    async def run() -> None:
+        source = OrbitdDopplerSource(
+            "127.0.0.1",
+            1,
+            "p-1",
+            401_000_000.0,
+            require_disciplined_time=True,
+        )
+        try:
+            with pytest.raises(ValueError, match="cannot fall back"):
+                await run_doppler_poll(
+                    source,
+                    lambda _value: None,
+                    asyncio.Event(),
+                    fallback_offset=lambda: 100.0,
+                )
+        finally:
+            await source.aclose()
+
+    asyncio.run(run())
 
 
 def test_orbitd_source_returns_none_when_unreachable() -> None:
@@ -147,9 +245,19 @@ def test_orbitd_source_reconnects_after_server_drops() -> None:
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             line = await reader.readline()
             if line:
-                reply = {"handle": "p-1", "sample": {
-                    "t_unix_s": 0.0, "az_deg": 0.0, "el_deg": 0.0, "az_rate_dps": 0.0,
-                    "el_rate_dps": 0.0, "range_m": 0.0, "range_rate_mps": 500.0}, "clamped": False}
+                reply = {
+                    "handle": "p-1",
+                    "sample": {
+                        "t_unix_s": 0.0,
+                        "az_deg": 0.0,
+                        "el_deg": 0.0,
+                        "az_rate_dps": 0.0,
+                        "el_rate_dps": 0.0,
+                        "range_m": 0.0,
+                        "range_rate_mps": 500.0,
+                    },
+                    "clamped": False,
+                }
                 writer.write((json.dumps(reply) + "\n").encode())
                 await writer.drain()
             writer.close()  # drop after one reply
@@ -157,10 +265,10 @@ def test_orbitd_source_reconnects_after_server_drops() -> None:
         server, port = await _serve(handle)
         try:
             src = OrbitdDopplerSource("127.0.0.1", port, "p-1", 4e8, now_fn=lambda: 0.0)
-            first = await src.read_offset_hz()   # ok
+            first = await src.read_offset_hz()  # ok
             second = await src.read_offset_hz()  # server dropped -> None, reconnect
             assert second is None
-            third = await src.read_offset_hz()   # fresh connection -> ok again
+            third = await src.read_offset_hz()  # fresh connection -> ok again
             await src.aclose()
             return first, third
         finally:
@@ -196,7 +304,8 @@ def test_poll_loop_applies_only_past_threshold_and_closes_source() -> None:
         # 100 applies (first); 105 within 10 -> skip; 200 applies; None skip; 200 within 0 skip
         src = _FakeSource([100.0, 105.0, 200.0, None, 200.0])
         task = asyncio.create_task(
-            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0))
+            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0)
+        )
         await asyncio.sleep(0.08)
         stop.set()
         await task
@@ -221,7 +330,8 @@ def test_poll_loop_survives_a_raising_apply() -> None:
 
         src = _FakeSource([50.0, 500.0])
         task = asyncio.create_task(
-            run_doppler_poll(src, apply, stop, period_s=0.001, resend_threshold_hz=10.0))
+            run_doppler_poll(src, apply, stop, period_s=0.001, resend_threshold_hz=10.0)
+        )
         await asyncio.sleep(0.05)
         stop.set()
         await task
@@ -252,8 +362,16 @@ def test_fallback_ignored_while_source_healthy() -> None:
         stop = asyncio.Event()
         src = _SteadySource(100.0)
         task = asyncio.create_task(
-            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0,
-                             fallback_offset=lambda: 9999.0, fallback_grace_s=0.005))
+            run_doppler_poll(
+                src,
+                applied.append,
+                stop,
+                period_s=0.001,
+                resend_threshold_hz=10.0,
+                fallback_offset=lambda: 9999.0,
+                fallback_grace_s=0.005,
+            )
+        )
         await asyncio.sleep(0.05)
         stop.set()
         await task
@@ -275,8 +393,16 @@ def test_fallback_takes_over_when_source_dies_midpass() -> None:
         # grace = 2 ticks; generous sleep so the loop actually runs enough ticks despite the
         # coarse (~15 ms) OS timer that stretches a nominal 1 ms period on some platforms.
         task = asyncio.create_task(
-            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0,
-                             fallback_offset=lambda: pushed["hz"], fallback_grace_s=0.002))
+            run_doppler_poll(
+                src,
+                applied.append,
+                stop,
+                period_s=0.001,
+                resend_threshold_hz=10.0,
+                fallback_offset=lambda: pushed["hz"],
+                fallback_grace_s=0.002,
+            )
+        )
         await asyncio.sleep(0.2)
         stop.set()
         await task
@@ -295,7 +421,8 @@ def test_no_fallback_freezes_last_offset_when_source_dies() -> None:
         stop = asyncio.Event()
         src = _FakeSource([100.0])  # one read, then None forever; no fallback provided
         task = asyncio.create_task(
-            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0))
+            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0)
+        )
         await asyncio.sleep(0.05)
         stop.set()
         await task
@@ -313,7 +440,8 @@ def test_poll_loop_skips_nonfinite_offset() -> None:
         stop = asyncio.Event()
         src = _FakeSource([float("nan"), float("inf"), 300.0])
         task = asyncio.create_task(
-            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0))
+            run_doppler_poll(src, applied.append, stop, period_s=0.001, resend_threshold_hz=10.0)
+        )
         await asyncio.sleep(0.15)
         stop.set()
         await task

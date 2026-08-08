@@ -22,6 +22,7 @@ callback the caller passes (``ctx.set_doppler`` → the rotator).
 
 License: GPLv3 (see ../COPYING).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -72,7 +73,12 @@ class _LineClient:
     reading request lines), so one connection serves the whole pass."""
 
     def __init__(
-        self, host: str, port: int, *, connect_timeout_s: float = 2.0, rpc_timeout_s: float = 1.0,
+        self,
+        host: str,
+        port: int,
+        *,
+        connect_timeout_s: float = 2.0,
+        rpc_timeout_s: float = 1.0,
     ) -> None:
         self._host = host
         self._port = int(port)
@@ -112,8 +118,13 @@ class _LineClient:
                 await self._reset()
                 return None
             return raw.decode("utf-8", errors="replace").rstrip("\n")
-        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError,  # noqa: UP041 (3.10)
-                asyncio.LimitOverrunError, ValueError) as e:
+        except (
+            OSError,
+            asyncio.TimeoutError,
+            asyncio.IncompleteReadError,  # noqa: UP041 (3.10)
+            asyncio.LimitOverrunError,
+            ValueError,
+        ) as e:
             # asyncio.TimeoutError: distinct from builtin TimeoutError on 3.10 (see _ensure).
             # LimitOverrunError/ValueError: a too-long or undecodable reply line must reconnect,
             # not propagate — _LineClient must NEVER raise to the poll loop.
@@ -144,15 +155,33 @@ class OrbitdDopplerSource:
     (when set, its value is sent as ``t_unix_s``); production leaves it ``None`` (omit)."""
 
     def __init__(
-        self, host: str, port: int, handle: str, center_freq_hz: float,
-        *, now_fn: Callable[[], float] | None = None,
+        self,
+        host: str,
+        port: int,
+        handle: str,
+        center_freq_hz: float,
+        *,
+        now_fn: Callable[[], float] | None = None,
+        require_disciplined_time: bool = False,
+        max_time_fix_age_s: float = 30.0,
     ) -> None:
+        if not isinstance(require_disciplined_time, bool):
+            raise ValueError("require_disciplined_time must be boolean")
+        if (
+            isinstance(max_time_fix_age_s, bool)
+            or not isinstance(max_time_fix_age_s, (int, float))
+            or not math.isfinite(max_time_fix_age_s)
+            or max_time_fix_age_s <= 0
+        ):
+            raise ValueError("max_time_fix_age_s must be finite and positive")
         self._client = _LineClient(host, port)
         self._host = host
         self._port = int(port)
         self._handle = handle
         self._f0 = float(center_freq_hz)
         self._now_fn = now_fn
+        self._require_disciplined_time = require_disciplined_time
+        self._max_time_fix_age_s = float(max_time_fix_age_s)
         self._failed = False  # so a persistent failure is logged LOUD once, not silently at DEBUG
 
     def _note_failure(self, msg: str) -> None:
@@ -172,48 +201,116 @@ class OrbitdDopplerSource:
         if reply is None:
             self._note_failure(
                 f"no reply from gs-orbitd at {self._host}:{self._port} (op=ephem_at "
-                f"handle={self._handle}) — is the daemon running? Doppler is NOT being applied.")
+                f"handle={self._handle}) — is the daemon running? Doppler is NOT being applied."
+            )
             return None
         try:
             obj: Any = json.loads(reply)
+            if obj["handle"] != self._handle or obj["clamped"] is not False:
+                raise ValueError("mismatched handle or clamped ephemeris")
             rr = float(obj["sample"]["range_rate_mps"])
         except (ValueError, KeyError, TypeError):
             self._note_failure(
                 f"gs-orbitd ephem_at returned no usable sample (reply={reply[:200]!r}). A "
                 f"gs-orbitd older than the ephem_at op (Doppler v2) answers this with an error "
-                f"— REDEPLOY gs-orbitd. Doppler is NOT being applied.")
+                f"— REDEPLOY gs-orbitd. Doppler is NOT being applied."
+            )
+            return None
+        if self._require_disciplined_time and not _has_disciplined_daemon_time(
+            obj, max_fix_age_s=self._max_time_fix_age_s
+        ):
+            self._note_failure(
+                "gs-orbitd did not prove fresh GPS-disciplined daemon time; "
+                "DIFI Doppler correction is NOT being applied"
+            )
             return None
         if self._failed:  # recovered after a warning — say so
             self._failed = False
-            _log.info("doppler: ephem_at recovered @ %s:%s — Doppler applying again",
-                      self._host, self._port)
+            _log.info(
+                "doppler: ephem_at recovered @ %s:%s — Doppler applying again",
+                self._host,
+                self._port,
+            )
         return doppler_shift_hz(self._f0, rr)
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    @property
+    def requires_disciplined_time(self) -> bool:
+        return self._require_disciplined_time
+
 
 def make_doppler_source(
-    *, source: str, center_freq_hz: float,
-    orbitd_host: str = "127.0.0.1", orbitd_port: int = DEFAULT_ORBITD_PORT, orbitd_handle: str = "",
+    *,
+    source: str,
+    center_freq_hz: float,
+    orbitd_host: str = "127.0.0.1",
+    orbitd_port: int = DEFAULT_ORBITD_PORT,
+    orbitd_handle: str = "",
     now_fn: Callable[[], float] | None = None,
+    require_disciplined_time: bool = False,
+    max_time_fix_age_s: float = 30.0,
 ) -> DopplerSource:
     """Pick the Doppler source (pure — no I/O; a source that can't actually connect just returns
     None each poll). ``orbitd`` (the default) polls gs-orbitd and needs a plan ``handle``; ``none``
     — or ``orbitd`` with no handle — → :class:`NullDopplerSource` (record-only)."""
     s = (source or "orbitd").strip().lower()
     if s in ("orbitd", "auto") and orbitd_handle:
-        _log.info("doppler: source=orbitd handle=%s @ %s:%s f0=%.0f",
-                  orbitd_handle, orbitd_host, orbitd_port, center_freq_hz)
-        return OrbitdDopplerSource(orbitd_host, orbitd_port, orbitd_handle, center_freq_hz,
-                                   now_fn=now_fn)
+        _log.info(
+            "doppler: source=orbitd handle=%s @ %s:%s f0=%.0f",
+            orbitd_handle,
+            orbitd_host,
+            orbitd_port,
+            center_freq_hz,
+        )
+        return OrbitdDopplerSource(
+            orbitd_host,
+            orbitd_port,
+            orbitd_handle,
+            center_freq_hz,
+            now_fn=now_fn,
+            require_disciplined_time=require_disciplined_time,
+            max_time_fix_age_s=max_time_fix_age_s,
+        )
     _log.info("doppler: no source (source=%r, orbitd_handle=%r); record-only", s, orbitd_handle)
     return NullDopplerSource()
 
 
+def _has_disciplined_daemon_time(reply: object, *, max_fix_age_s: float) -> bool:
+    """Validate orbit-time evidence without mistaking it for SDR clock evidence."""
+    if not isinstance(reply, dict) or reply.get("time_source") != "daemon":
+        return False
+    model = reply.get("time")
+    if not isinstance(model, dict):
+        return False
+    if model.get("quality") != "GPS" or model.get("locked") is not True:
+        return False
+    if isinstance(model.get("offset_s"), bool) or isinstance(model.get("fix_age_s"), bool):
+        return False
+    try:
+        offset = float(model["offset_s"])
+        age = float(model["fix_age_s"])
+        sample_time_raw = reply["sample"]["t_unix_s"]
+        if isinstance(sample_time_raw, bool):
+            return False
+        sample_time = float(sample_time_raw)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (
+        math.isfinite(offset)
+        and math.isfinite(age)
+        and 0.0 <= age <= max_fix_age_s
+        and math.isfinite(sample_time)
+    )
+
+
 async def run_doppler_poll(
-    source: DopplerSource, apply_offset: Callable[[float], None], stop: asyncio.Event,
-    *, period_s: float = DEFAULT_POLL_PERIOD_S,
+    source: DopplerSource,
+    apply_offset: Callable[[float], None],
+    stop: asyncio.Event,
+    *,
+    period_s: float = DEFAULT_POLL_PERIOD_S,
     resend_threshold_hz: float = DEFAULT_RESEND_THRESHOLD_HZ,
     fallback_offset: Callable[[], float | None] | None = None,
     fallback_grace_s: float = DEFAULT_FALLBACK_GRACE_S,
@@ -233,6 +330,12 @@ async def run_doppler_poll(
     hand-off. A single reader applies here, so poll and fallback never fight; a good source read
     resets the grace and reclaims ownership. ``None`` ⇒ no fallback (freeze, as before). Non-finite
     offsets (a NaN/inf from a decayed-TLE range-rate or a bad pushed value) are never applied."""
+    if (
+        isinstance(source, OrbitdDopplerSource)
+        and source.requires_disciplined_time
+        and fallback_offset is not None
+    ):
+        raise ValueError("strict DIFI Doppler cannot fall back to an unproved pushed time basis")
     last: float | None = None
     on_fallback = False  # so the poll→push handoff is logged once (visible in the INFO journal)
     last_log = 0.0  # throttle the "applying" INFO so the journal SHOWS the Doppler curve
@@ -258,14 +361,19 @@ async def run_doppler_poll(
                     on_fallback = True
                     _log.warning(
                         "doppler: poll source silent for >%.1fs — driving Doppler from the "
-                        "orchestrator push instead (check gs-orbitd ephem_at)", fallback_grace_s)
+                        "orchestrator push instead (check gs-orbitd ephem_at)",
+                        fallback_grace_s,
+                    )
                 try:
                     offset = fallback_offset()
                 except Exception:  # noqa: BLE001 — a bad fallback must not kill the poll/recorder
                     _log.exception("doppler: fallback_offset() raised")
                     offset = None
-            if (offset is not None and math.isfinite(offset)
-                    and (last is None or abs(offset - last) >= resend_threshold_hz)):
+            if (
+                offset is not None
+                and math.isfinite(offset)
+                and (last is None or abs(offset - last) >= resend_threshold_hz)
+            ):
                 try:
                     apply_offset(offset)
                     last = offset
@@ -276,7 +384,10 @@ async def run_doppler_poll(
                     if now - last_log >= 5.0:
                         _log.info(
                             "doppler: applying %.0f Hz to the rotator (%d retunes in %.1fs)",
-                            offset, applied_since_log, now - last_log)
+                            offset,
+                            applied_since_log,
+                            now - last_log,
+                        )
                         last_log = now
                         applied_since_log = 0
                 except Exception:  # noqa: BLE001 — a rotator glitch must not kill the poll/recorder
