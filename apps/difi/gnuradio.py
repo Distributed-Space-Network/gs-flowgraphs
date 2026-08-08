@@ -32,6 +32,7 @@ from .codec import (
     StandardContextPacket,
     Timestamp,
     TimestampType,
+    VersionContextPacket,
     pack_cs16_iq,
     unpack_cs16_iq,
 )
@@ -88,6 +89,14 @@ _PLAN_KEYS = {
     "profiles",
 }
 _JOURNAL_BATCH_PACKETS = 64
+# DIFI v1.2.1 Table 4-17 identifies the software build with a compiled
+# year/day/revision tuple.  This tuple pins the initial live station profile
+# introduced on 2026-08-08 (day 220); revision 1 is the first build that emits
+# Version Flow Signal Context.  It changes only with a reviewed wire-profile
+# revision, never with wall-clock time at process start.
+_VERSION_BUILD_YEAR = 2026
+_VERSION_BUILD_DAY = 220
+_VERSION_BUILD_REVISION = 1
 _DISCONTINUITIES = {
     StreamEventKind.AMBIGUOUS,
     StreamEventKind.CONTEXT_CHANGED,
@@ -686,7 +695,9 @@ class DifiEgressAdapter:
         self,
         profile: RuntimeProfile,
         descriptor: IqStreamDescriptor,
-        send: Callable[[DataPacket | StandardContextPacket], LocalSendReceipt],
+        send: Callable[
+            [DataPacket | StandardContextPacket | VersionContextPacket], LocalSendReceipt
+        ],
     ) -> None:
         if profile.role != "producer" or descriptor.profile_id != profile.id:
             raise DifiIqError("egress requires its matching producer profile")
@@ -700,6 +711,8 @@ class DifiEgressAdapter:
         self._lock = threading.Lock()
         self._data_sequence = 0
         self._context_sequence = 0
+        self._version_sequence = 0
+        self._version_sent = False
         self._context_sent = False
         self._last_context_timestamp_ps: int | None = None
         self._data_since_context = profile.context_interval_packets
@@ -811,6 +824,14 @@ class DifiEgressAdapter:
                 ):
                     break
                 chunk = self._queue.popleft()
+            if not self._version_sent:
+                receipt = self._send(self._version_context(chunk.timestamp))
+                self._version_sequence = (self._version_sequence + 1) & 0xF
+                if not receipt.locally_accepted:
+                    self.stats.packets_send_rejected += 1
+                    self.stats.samples_dropped += chunk.sample_count
+                    continue
+                self._version_sent = True
             if self._context_due(chunk.timestamp):
                 receipt = self._send(self._context(chunk.timestamp, chunk.quality))
                 self._context_sequence = (self._context_sequence + 1) & 0xF
@@ -837,6 +858,17 @@ class DifiEgressAdapter:
             self._data_sequence = (self._data_sequence + 1) & 0xF
             self._data_since_context += 1
         return sent
+
+    def _version_context(self, timestamp: Timestamp) -> VersionContextPacket:
+        return VersionContextPacket(
+            stream_id=self.profile.stream_id,
+            sequence=self._version_sequence,
+            timestamp=timestamp,
+            context_changed=True,
+            year=_VERSION_BUILD_YEAR,
+            day_of_year=_VERSION_BUILD_DAY,
+            revision=_VERSION_BUILD_REVISION,
+        )
 
     def _context(
         self, timestamp: Timestamp, quality: TimeQualityEvidence | None

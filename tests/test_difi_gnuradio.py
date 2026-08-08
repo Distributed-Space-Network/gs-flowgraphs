@@ -11,7 +11,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from difi.codec import DataPacket, ReferencePoint, StandardContextPacket, Timestamp, TimestampType
+from difi.codec import (
+    DataPacket,
+    ReferencePoint,
+    StandardContextPacket,
+    Timestamp,
+    TimestampType,
+    VersionContextPacket,
+)
 from difi.continuity import replay_journal
 from difi.gnuradio import (
     DifiEgressAdapter,
@@ -316,6 +323,18 @@ def test_supervised_egress_fans_out_one_timeline_and_flushes() -> None:
     assert all(summary["samples_offered"] == 20 for summary in summaries)
     assert all(summary["packets_locally_sent"] == 1 for summary in summaries)
     for producer in runtime.producers:
+        versions = [packet for packet in producer.sent if isinstance(packet, VersionContextPacket)]
+        assert versions == [
+            VersionContextPacket(
+                stream_id=7,
+                sequence=0,
+                timestamp=Timestamp(TimestampType.POSIX, 100, 0),
+                context_changed=True,
+                year=2026,
+                day_of_year=220,
+                revision=1,
+            )
+        ]
         data = [packet for packet in producer.sent if isinstance(packet, DataPacket)]
         assert len(data) == 1
         assert data[0].timestamp == Timestamp(TimestampType.POSIX, 100, 0)
@@ -379,6 +398,7 @@ def test_egress_never_blocks_and_counts_bounded_queue_loss() -> None:
     assert adapter.queued_packets == 2
     assert adapter.drain() == 2
     assert [type(packet) for packet in sent] == [
+        VersionContextPacket,
         StandardContextPacket,
         DataPacket,
         DataPacket,
@@ -409,9 +429,10 @@ def test_vectorized_egress_fills_partial_tail_without_converting_dropped_suffix(
     assert adapter.drain() == 2
     data = [packet for packet in sent if isinstance(packet, DataPacket)]
     assert [len(packet.payload) for packet in data] == [80, 80]
+    assert isinstance(sent[0], VersionContextPacket)
     assert sent[0].context_changed is True
-    assert sent[1].timestamp.fractional_picoseconds == 0
-    assert sent[2].timestamp.fractional_picoseconds == 20_000_000
+    assert data[0].timestamp.fractional_picoseconds == 0
+    assert data[1].timestamp.fractional_picoseconds == 20_000_000
 
     with pytest.raises(DifiIqError, match="finite"):
         adapter.offer(
