@@ -36,6 +36,7 @@ from _spawn_contract import (
     build_argparser,
     connect_spawn_sockets,
     frame_received_event,
+    load_difi_plan,
     load_params,
     run_command_loop,
     send_event,
@@ -52,6 +53,7 @@ _DEFAULT_SAMPLE_RATE = 2_000_000
 # the pass fails closed (supervisor ready timeout is 30 s; leave room for the
 # gr-soapy open itself).
 _FIRST_SAMPLE_TIMEOUT_S = 15.0
+_DIFI_POLL_PERIOD_S = 0.005
 
 
 def _append_frame_record(
@@ -187,22 +189,52 @@ async def amain(args) -> int:
     # SDR opened, the settings applied, the stream is ACTIVE and samples flow.
     # A build/open failure fails the pass here (error event + nonzero exit)
     # instead of being swallowed behind a live-looking command loop.
+    difi_task: asyncio.Task[None] | None = None
+    ctx = None
+    flowgraph_started = False
     try:
         # Import INSIDE the try: a missing dependency (e.g. an un-deployed helper
         # module) must surface as a failed pass, not a silent journal line —
         # which once left a dead pass with no capture and no error.
         from gnuradio_satellites import build_satellites_rx
 
+        from difi.gnuradio import parse_runtime_plan
+
+        raw_difi_plan = load_difi_plan(getattr(args, "difi_plan", ""))
+        difi_plan = parse_runtime_plan(raw_difi_plan) if raw_difi_plan is not None else None
+
         # Pre-demod IQ capture is wired inside build_satellites_rx (PassRecorder taps
         # the SDR source; ctx.stop() finalizes) — uniform with the other RX engines.
-        ctx = build_satellites_rx(args, satellite, sample_rate, params)
+        ctx = build_satellites_rx(
+            args, satellite, sample_rate, params, difi_plan=difi_plan
+        )
         # RX: start streaming + recording at spawn (arm — before AOS) so the
         # front-end is warm and the whole window is captured. Do NOT gate on
         # cmd:start (that's for TX keying); cmd:start still fires the 'started'
         # status event and cmd:stop ends the pass.
         ctx.start()
+        flowgraph_started = True
+
+        async def _pump_difi() -> None:
+            while not stop_requested.is_set():
+                ctx.poll_difi()
+                await asyncio.sleep(_DIFI_POLL_PERIOD_S)
+
+        if ctx.difi_status():
+            difi_task = asyncio.create_task(_pump_difi(), name="difi-egress-pump")
     except Exception as e:
         log.exception("gr-satellites: engine failed to start (satellite=%s)", satellite)
+        stop_requested.set()
+        if difi_task is not None:
+            difi_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await difi_task
+        if ctx is not None and flowgraph_started:
+            with contextlib.suppress(Exception):
+                ctx.stop()
+        if ctx is not None:
+            with contextlib.suppress(Exception):
+                ctx.finish_difi()
         with contextlib.suppress(Exception):
             await send_event(
                 sockets.status_writer,
@@ -213,7 +245,18 @@ async def amain(args) -> int:
     # the SDR delivers). No recorder → proof unavailable, reported as such.
     # R2-15: the proof must not depend on the RECORDING feature flag — fall back to the GR
     # source's own item count, so a deaf radio is caught even with recording off.
-    probe = first_sample_probe(getattr(ctx, "recorder", None), source=getattr(ctx, "src", None))
+    # A DIFI consumer must announce that its socket/graph is READY before the
+    # remote scheduler starts the producer. Waiting for the first network
+    # sample here deadlocks that sink-ready -> source-start handshake. Final
+    # completion still requires non-empty accepted/output IQ. Physical Soapy
+    # keeps the existing pre-ready first-sample hardware proof.
+    probe = (
+        None
+        if ctx.iq_source == "difi"
+        else first_sample_probe(
+            getattr(ctx, "recorder", None), source=getattr(ctx, "src", None)
+        )
+    )
     first: bool | None = None
     if probe is not None:
         first = await await_first_samples(probe, timeout_s=_FIRST_SAMPLE_TIMEOUT_S)
@@ -230,6 +273,27 @@ async def amain(args) -> int:
                 )
             with contextlib.suppress(Exception):
                 ctx.stop()
+            if difi_task is not None:
+                difi_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await difi_task
+            with contextlib.suppress(Exception):
+                ctx.finish_difi()
+            return 1
+    if difi_task is not None and difi_task.done():
+        try:
+            await difi_task
+        except Exception as e:
+            log.exception("DIFI egress failed before receiver readiness")
+            with contextlib.suppress(Exception):
+                await send_event(
+                    sockets.status_writer,
+                    {"event": "error", "code": "difi-egress-failed", "detail": repr(e)},
+                )
+            with contextlib.suppress(Exception):
+                ctx.stop()
+            with contextlib.suppress(Exception):
+                ctx.finish_difi()
             return 1
     decoder = "gr-satellites" if ctx.framing == "grsatellites" else "fallback"
     out_dir = getattr(args, "output_dir", None)
@@ -241,6 +305,22 @@ async def amain(args) -> int:
     no_decode_reason = getattr(ctx, "no_decode_reason", "")
     if no_decode_reason:
         log.error("RECORDER-ONLY pass: %s", no_decode_reason)
+    difi_ready = ctx.difi_status()
+    if ctx.iq_source == "soapy":
+        source_ready = sdr_ready_fields(
+            device=str(args.sdr_args or ""),
+            requested=merge_sdr_params(params),
+            applied=getattr(ctx, "sdr_applied", None),
+            actual=readback_soapy_settings(ctx.src),
+            stream_active=True,
+            first_samples=first,
+        )
+    else:
+        source_ready = {
+            "iq_source": "difi",
+            "stream_active": True,
+            "first_samples": first,
+        }
 
     await send_event(
         sockets.status_writer,
@@ -257,14 +337,8 @@ async def amain(args) -> int:
             "decoder": decoder,
             "satellite": satellite,
             "flowgraph_version": VERSION,
-            **sdr_ready_fields(
-                device=str(args.sdr_args or ""),
-                requested=merge_sdr_params(params),
-                applied=getattr(ctx, "sdr_applied", None),
-                actual=readback_soapy_settings(ctx.src),
-                stream_active=True,
-                first_samples=first,
-            ),
+            **({"difi": difi_ready} if difi_ready else {}),
+            **source_ready,
         },
     )
 
@@ -320,7 +394,7 @@ async def amain(args) -> int:
         # pushed offset (``doppler["hz"]``, kept fresh by _on_set_doppler) to the poll loop if the
         # source dies mid-pass, so a gs-orbitd outage/handle-eviction can't freeze Doppler.
         doppler_task = None
-        if doppler_poll:
+        if doppler_poll and ctx.owns_doppler:
             doppler_task = asyncio.create_task(
                 run_doppler_poll(
                     doppler_source,
@@ -335,10 +409,12 @@ async def amain(args) -> int:
         try:
             while not stop_requested.is_set():
                 await asyncio.sleep(_DECODE_PERIOD_S)
+                if difi_task is not None and difi_task.done():
+                    await difi_task
                 # Legacy control-socket push — ONLY when no poll source resolved (else the poll owns
                 # Doppler and this would fight it). Retained so a station without gs-orbitd (or a
                 # handle-less pass) still gets orchestrator-pushed Doppler (backward compatible).
-                if not doppler_poll and doppler["hz"] != last_doppler:
+                if ctx.owns_doppler and not doppler_poll and doppler["hz"] != last_doppler:
                     last_doppler = doppler["hz"]
                     ctx.set_doppler(last_doppler)
                 # Decode is LIVE: gr-satellites and/or our one demod (the bird's backend mode),
@@ -347,29 +423,53 @@ async def amain(args) -> int:
                 for decoded in ctx.drain_frames():
                     await _emit_decoded(decoded)
         finally:
+            stop_requested.set()
             if doppler_task is not None:
                 doppler_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await doppler_task
-            # Stop/wait first so every scheduler buffer reaches the sinks, then drain once more
-            # and finalize each native streaming decoder. This is the only safe place to capture
-            # a frame ending immediately before the pass stop command.
-            ctx.stop()
-            for decoded in ctx.drain_frames():
-                await _emit_decoded(decoded)
-            for decoded in ctx.flush_frames():
-                await _emit_decoded(decoded)
-            shadow = ctx.finalize_shadow()
-            if shadow is not None:
-                await send_event(
-                    sockets.status_writer,
-                    {
-                        "event": "native_shadow_summary",
-                        "comparison": "payload",
-                        **shadow.as_dict(),
-                    },
-                )
+            difi_error: BaseException | None = None
+            if difi_task is not None:
+                try:
+                    await difi_task
+                except BaseException as exc:
+                    difi_error = exc
+            try:
+                # Stop/wait first so every scheduler buffer reaches the sinks,
+                # then drain the decoder and DIFI tails. DIFI cleanup is in the
+                # finally block so a driver/decoder teardown failure cannot leak
+                # an open UDP endpoint.
+                ctx.stop()
+                for decoded in ctx.drain_frames():
+                    await _emit_decoded(decoded)
+                for decoded in ctx.flush_frames():
+                    await _emit_decoded(decoded)
+                shadow = ctx.finalize_shadow()
+                if shadow is not None:
+                    await send_event(
+                        sockets.status_writer,
+                        {
+                            "event": "native_shadow_summary",
+                            "comparison": "payload",
+                            **shadow.as_dict(),
+                        },
+                    )
+            finally:
+                try:
+                    difi_summary = ctx.finish_difi()
+                except BaseException as exc:
+                    difi_summary = ctx.difi_status()
+                    if difi_error is None:
+                        difi_error = exc
+                if difi_summary:
+                    with contextlib.suppress(Exception):
+                        await send_event(
+                            sockets.status_writer,
+                            {"event": "difi_summary", **difi_summary},
+                        )
             ctx.wait()
+            if difi_error is not None:
+                raise RuntimeError("DIFI egress failed during the pass") from difi_error
 
     engine_task = asyncio.create_task(_engine(), name="gr-satellites")
     # R-11: an engine loop that dies mid-pass fails the pass (error event +
@@ -377,17 +477,30 @@ async def amain(args) -> int:
     watch_engine_death(engine_task, sockets.status_writer, sockets.control_reader, stop_requested)
     handlers = {"start": _on_start, "stop": _on_stop, "set_doppler": _on_set_doppler}
 
-    async def _shutdown_engine() -> None:
+    async def _shutdown_engine() -> BaseException | None:
         """Idempotent engine teardown — settle the gr-satellites task fully."""
         stop_requested.set()
         started.set()
-        await asyncio.gather(engine_task, return_exceptions=True)
+        result = (await asyncio.gather(engine_task, return_exceptions=True))[0]
+        return result if isinstance(result, BaseException) else None
 
     try:
         reason = await run_command_loop(sockets.control_reader, handlers, sockets.status_writer)
         # P0-08: engine teardown BEFORE the explicit stopped ack; then exit 0.
         # EOF is transport loss — no ack, exit nonzero.
-        await _shutdown_engine()
+        engine_failure = await _shutdown_engine()
+        if engine_failure is not None:
+            log.error("receiver engine failed: %r", engine_failure)
+            with contextlib.suppress(Exception):
+                await send_event(
+                    sockets.status_writer,
+                    {
+                        "event": "error",
+                        "code": "engine-runtime-failed",
+                        "detail": repr(engine_failure),
+                    },
+                )
+            return 1
         if reason == "handler-failed":
             # A command handler raised. The app must NOT return 0: gs-client's supervisor
             # classifies a clean exit as a normal stop, and the pass would complete as if

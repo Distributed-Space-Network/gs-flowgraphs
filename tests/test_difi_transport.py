@@ -228,7 +228,6 @@ def test_transport_config_requires_immutable_allowlists_and_finite_clock() -> No
             UdpBind(_HOST, _free_udp_port()),
             [destination],  # type: ignore[arg-type]
         )
-
     with pytest.raises(DifiTransportError, match="finite"):
         BoundedUdpSender(
             UdpSenderConfig("session", UdpBind(_HOST, _free_udp_port()), frozenset({destination})),
@@ -243,6 +242,25 @@ def test_transport_config_requires_immutable_allowlists_and_finite_clock() -> No
             frozenset({7}),
         )
 
+
+def test_transport_fails_closed_when_selected_interface_cannot_be_enforced() -> None:
+    destination = UdpPeer(_HOST, _free_udp_port())
+    config = UdpSenderConfig(
+        "session",
+        UdpBind(_HOST, _free_udp_port()),
+        frozenset({destination}),
+        interface_name="definitely-missing-difi0",
+    )
+    with pytest.raises(DifiTransportError, match="does not exist"):
+        BoundedUdpSender(config)
+
+    with pytest.raises(DifiTransportError, match="canonical"):
+        UdpSenderConfig(
+            "session",
+            UdpBind(_HOST, _free_udp_port()),
+            frozenset({destination}),
+            interface_name="../escape",
+        )
 
 def test_stream_key_validates_session_peer_stream_and_class_widths() -> None:
     with pytest.raises(DifiTransportError, match="session_id"):

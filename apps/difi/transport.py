@@ -16,6 +16,7 @@ import math
 import os
 import re
 import socket
+import struct
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,6 +40,7 @@ _MAX_DATAGRAMS_PER_SECOND = 1_000_000
 _MAX_STREAMS = 4_096
 _MAX_PEERS = 4_096
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_INTERFACE_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
 
 
 class DifiTransportError(RuntimeError):
@@ -150,6 +152,7 @@ class UdpReceiverConfig:
     max_datagrams_per_poll: int = 64
     max_datagrams_per_second: int = 20_000
     burst_datagrams: int = 256
+    interface_name: str | None = None
 
     def __post_init__(self) -> None:
         _validate_common_config(
@@ -161,6 +164,7 @@ class UdpReceiverConfig:
         )
         if not isinstance(self.bind, UdpBind):
             raise DifiTransportError("bind must be an exact UdpBind")
+        _validate_interface_name(self.interface_name)
         if not isinstance(self.allowed_peers, frozenset) or not self.allowed_peers:
             raise DifiTransportError("allowed_peers must contain at least one exact endpoint")
         if len(self.allowed_peers) > _MAX_PEERS:
@@ -193,6 +197,7 @@ class UdpSenderConfig:
     socket_buffer_bytes: int = 512 * 1024
     max_datagrams_per_second: int = 20_000
     burst_datagrams: int = 256
+    interface_name: str | None = None
 
     def __post_init__(self) -> None:
         _validate_common_config(
@@ -204,6 +209,7 @@ class UdpSenderConfig:
         )
         if not isinstance(self.bind, UdpBind):
             raise DifiTransportError("bind must be an exact UdpBind")
+        _validate_interface_name(self.interface_name)
         if not isinstance(self.allowed_destinations, frozenset) or not self.allowed_destinations:
             raise DifiTransportError(
                 "allowed_destinations must contain at least one exact endpoint"
@@ -263,6 +269,7 @@ class BoundedUdpReceiver:
         try:
             self._socket.setblocking(False)
             self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, config.socket_buffer_bytes)
+            _bind_socket_to_interface(self._socket, config.interface_name)
             self._socket.bind((config.bind.host, config.bind.port))
         except BaseException:
             self._socket.close()
@@ -366,6 +373,7 @@ class BoundedUdpSender:
             self._socket.setblocking(False)
             self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, config.socket_buffer_bytes)
             _set_ipv4_do_not_fragment(self._socket)
+            _bind_socket_to_interface(self._socket, config.interface_name)
             self._socket.bind((config.bind.host, config.bind.port))
         except BaseException:
             self._socket.close()
@@ -435,6 +443,45 @@ def _validate_ipv4(host: str) -> str:
     if address.is_unspecified or address.is_multicast or str(address) == "255.255.255.255":
         raise DifiTransportError("UDP endpoint must be an exact unicast IPv4 address")
     return str(address)
+
+
+def _validate_interface_name(name: str | None) -> None:
+    if name is not None and (
+        not isinstance(name, str) or _INTERFACE_NAME.fullmatch(name) is None
+    ):
+        raise DifiTransportError("interface_name must be a canonical local interface name")
+
+
+def _bind_socket_to_interface(sock: socket.socket, name: str | None) -> None:
+    """Fail closed unless the configured IPv4 socket is scoped to the named NIC."""
+
+    if name is None:
+        return
+    try:
+        index = socket.if_nametoindex(name)
+    except OSError as exc:
+        raise DifiTransportError(f"DIFI interface {name!r} does not exist") from exc
+    try:
+        if os.name == "nt":
+            # Windows expects the interface index as a network-order ULONG.
+            option = getattr(socket, "IP_UNICAST_IF", 31)
+            sock.setsockopt(socket.IPPROTO_IP, option, struct.pack("!I", index))
+        elif hasattr(socket, "SO_BINDTODEVICE"):
+            sock.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_BINDTODEVICE,
+                name.encode("ascii") + b"\0",
+            )
+        elif hasattr(socket, "IP_BOUND_IF"):
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_BOUND_IF, index)
+        else:
+            raise DifiTransportError(
+                "this platform cannot enforce the configured DIFI interface"
+            )
+    except OSError as exc:
+        raise DifiTransportError(
+            f"cannot bind DIFI socket to interface {name!r}: {exc}"
+        ) from exc
 
 
 def _validate_common_config(

@@ -83,9 +83,23 @@ class ReplayTimeline:
 class ContinuityJournal:
     """Create one exclusive append-only event journal for a CF32 artifact."""
 
-    def __init__(self, path: Path, policy: StreamPolicy) -> None:
+    def __init__(
+        self,
+        path: Path,
+        policy: StreamPolicy,
+        *,
+        max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
+    ) -> None:
         self.path = _validate_journal_path(path, must_exist=False)
         self.policy = policy
+        if (
+            not isinstance(max_file_bytes, int)
+            or isinstance(max_file_bytes, bool)
+            or max_file_bytes < 1
+        ):
+            raise ContinuityJournalError("max_file_bytes must be a positive integer")
+        self._max_file_bytes = max_file_bytes
+        self._bytes_written = 0
         self._lock = threading.Lock()
         self._closed = False
         self._record_order = 0
@@ -122,6 +136,7 @@ class ContinuityJournal:
             )
         except BaseException:
             self._file.close()
+            self.path.unlink(missing_ok=True)
             raise
 
     def append_update(self, update: StreamUpdate) -> int:
@@ -302,9 +317,12 @@ class ContinuityJournal:
                 raise ContinuityJournalError("serialized journal record exceeds the line bound")
             encoded.append(line)
         payload = b"".join(encoded)
+        if self._bytes_written + len(payload) > self._max_file_bytes:
+            raise ContinuityJournalError("continuity journal reached its configured file bound")
         written = self._file.write(payload)
         if written != len(payload):
             raise ContinuityJournalError(f"short journal write: {written}/{len(payload)} bytes")
+        self._bytes_written += written
         self._file.flush()
 
     def _require_open(self) -> None:

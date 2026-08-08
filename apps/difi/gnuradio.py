@@ -16,10 +16,12 @@ import json
 import math
 import re
 import threading
+import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -33,7 +35,8 @@ from .codec import (
     pack_cs16_iq,
     unpack_cs16_iq,
 )
-from .stream import DifiStreamState, StreamEventKind, StreamPolicy, StreamUpdate
+from .continuity import ContinuityJournal
+from .stream import AcceptedSamples, DifiStreamState, StreamEventKind, StreamPolicy, StreamUpdate
 from .timebase import SampleClockOrigin, TimeQualityEvidence
 from .transport import (
     BoundedUdpReceiver,
@@ -84,6 +87,7 @@ _PLAN_KEYS = {
     "sink_profile_ids",
     "profiles",
 }
+_JOURNAL_BATCH_PACKETS = 64
 _DISCONTINUITIES = {
     StreamEventKind.AMBIGUOUS,
     StreamEventKind.CONTEXT_CHANGED,
@@ -91,6 +95,7 @@ _DISCONTINUITIES = {
     StreamEventKind.GAP,
     StreamEventKind.RESTART,
 }
+_LIVE_INGRESS_FAILURES = _DISCONTINUITIES | {StreamEventKind.DATA_WITHOUT_CONTEXT}
 _SAFE_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _SAFE_INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
 _SAFE_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
@@ -122,6 +127,10 @@ class DopplerOwner(str, Enum):
 class RuntimeProfile:
     id: str
     role: str
+    transport: str
+    isolated_network: bool
+    interface: str
+    credential_ref: str | None
     local_address: str
     local_port: int
     peer_address: str
@@ -260,6 +269,212 @@ class _EgressChunk:
     quality: TimeQualityEvidence | None
 
 
+class HostSampleTimeline:
+    """One host-clock anchor followed by an exact sample-index timeline.
+
+    Reading wall clock for every GNU Radio work call would turn scheduler
+    jitter into false source-time gaps.  This object samples the host clock
+    once, at the first IQ vector, then advances exclusively by sample count.
+    The current live implementation deliberately accepts only POSIX because
+    converting the host's POSIX clock to UTC/GPS requires a reviewed leap
+    table which is not part of the runtime-plan handoff.
+    """
+
+    def __init__(
+        self,
+        profile: RuntimeProfile,
+        *,
+        clock_ns: Callable[[], int] = time.time_ns,
+    ) -> None:
+        if profile.timestamp_mode is not TimestampMode.HOST_UTC:
+            raise DifiIqError("host sample timeline cannot satisfy hardware_required timing")
+        if profile.timestamp_kind is not TimestampType.POSIX:
+            raise DifiIqError(
+                "live host timing supports only the POSIX epoch without a reviewed offset table"
+            )
+        self._profile = profile
+        self._clock_ns = clock_ns
+        self._anchor_picoseconds: int | None = None
+        self._next_sample = 0
+        self._lock = threading.Lock()
+
+    @property
+    def samples_timed(self) -> int:
+        with self._lock:
+            return self._next_sample
+
+    def next(self, sample_count: int) -> Timestamp:
+        if (
+            not isinstance(sample_count, int)
+            or isinstance(sample_count, bool)
+            or sample_count < 1
+        ):
+            raise DifiIqError("sample_count must be a positive integer")
+        with self._lock:
+            if self._anchor_picoseconds is None:
+                now_ns = self._clock_ns()
+                if not isinstance(now_ns, int) or isinstance(now_ns, bool) or now_ns < 0:
+                    raise DifiIqError("host clock returned an invalid POSIX nanosecond value")
+                self._anchor_picoseconds = now_ns * 1_000
+            total = self._anchor_picoseconds + (
+                self._next_sample * 1_000_000_000_000
+            ) // self._profile.sample_rate_hz
+            self._next_sample += sample_count
+        seconds, fractional = divmod(total, 1_000_000_000_000)
+        if seconds > 0xFFFFFFFF:
+            raise DifiIqError("host timestamp is outside the DIFI 32-bit POSIX epoch")
+        return Timestamp(TimestampType.POSIX, seconds, fractional)
+
+
+class DifiEgressRuntime:
+    """Supervise nonblocking fan-out from one IQ port to DIFI producers.
+
+    ``offer`` is scheduler-safe: it records the first failure and always
+    returns the input sample count, so a DIFI failure cannot backpressure the
+    recorder or decoder branches.  The owner must call :meth:`poll` from its
+    supervised pass loop; that call fails the pass on any recorded exception
+    or explicit local loss.
+    """
+
+    def __init__(
+        self,
+        plan: RuntimePlan,
+        descriptors: tuple[IqStreamDescriptor, ...],
+        *,
+        producer_factory: Callable[
+            [str, RuntimeProfile, IqStreamDescriptor], Any
+        ]
+        | None = None,
+        clock_ns: Callable[[], int] = time.time_ns,
+    ) -> None:
+        if plan.source is not None or plan.iq_source == "difi":
+            raise DifiIqError("egress runtime cannot own a DIFI IQ source")
+        if len(descriptors) != len(plan.sinks) or tuple(
+            descriptor.profile_id for descriptor in descriptors
+        ) != tuple(profile.id for profile in plan.sinks):
+            raise DifiIqError("egress descriptors do not match selected sink profiles")
+        if not plan.sinks:
+            raise DifiIqError("egress runtime requires at least one producer profile")
+        timing_keys = {
+            (
+                profile.sample_rate_hz,
+                profile.timestamp_mode,
+                profile.timestamp_kind,
+            )
+            for profile in plan.sinks
+        }
+        if len(timing_keys) != 1:
+            raise DifiIqError("one IQ port requires identical producer timing profiles")
+        self.plan = plan
+        self.descriptors = descriptors
+        self.timeline = HostSampleTimeline(plan.sinks[0], clock_ns=clock_ns)
+        factory = producer_factory or DifiUdpProducer
+        self._producers: list[Any] = []
+        self._failure: Exception | None = None
+        self._closed = False
+        try:
+            for profile, descriptor in zip(plan.sinks, descriptors, strict=True):
+                self._producers.append(factory(plan.session_id, profile, descriptor))
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def producers(self) -> tuple[Any, ...]:
+        return tuple(self._producers)
+
+    def offer(self, samples: np.ndarray) -> int:
+        values = np.asarray(samples)
+        count = int(values.size) if values.ndim == 1 else 0
+        if count < 1:
+            self._remember(DifiIqError("live DIFI sink received an empty or non-vector input"))
+            return count
+        try:
+            timestamp = self.timeline.next(count)
+            for producer in self._producers:
+                try:
+                    producer.offer(values, timestamp=timestamp)
+                except Exception as exc:  # keep every independent fan-out alive
+                    self._remember(exc)
+        except Exception as exc:
+            self._remember(exc)
+        return count
+
+    def poll(self, *, max_packets: int = 64) -> int:
+        sent = 0
+        for producer in self._producers:
+            try:
+                sent += int(producer.poll(max_packets=max_packets, flush_partial=False))
+            except Exception as exc:
+                self._remember(exc)
+        self.raise_if_failed()
+        return sent
+
+    def finish(self) -> tuple[dict[str, int | str], ...]:
+        """Flush the bounded final partial packets, validate, and close."""
+
+        if not self._closed:
+            for producer in self._producers:
+                try:
+                    # The adapter queue is bounded by queue_packets, so one
+                    # full-capacity drain is sufficient after the graph stops.
+                    producer.flush(max_packets=producer.adapter.profile.queue_packets)
+                except Exception as exc:
+                    self._remember(exc)
+        summaries = self.summaries()
+        self.close()
+        self.raise_if_failed()
+        return summaries
+
+    def summaries(self) -> tuple[dict[str, int | str], ...]:
+        output: list[dict[str, int | str]] = []
+        for descriptor, producer in zip(self.descriptors, self._producers, strict=True):
+            stats = producer.adapter.stats
+            output.append(
+                {
+                    "profile_id": descriptor.profile_id,
+                    "samples_offered": stats.samples_offered,
+                    "samples_queued": stats.samples_queued,
+                    "samples_dropped": stats.samples_dropped,
+                    "packets_queued": stats.packets_queued,
+                    "packets_dropped": stats.packets_dropped,
+                    "packets_locally_sent": stats.packets_locally_sent,
+                    "packets_send_rejected": stats.packets_send_rejected,
+                    "clipped_components": stats.clipped_components,
+                    "queued_packets": producer.adapter.queued_packets,
+                }
+            )
+        return tuple(output)
+
+    def raise_if_failed(self) -> None:
+        if self._failure is not None:
+            raise RuntimeError("DIFI egress runtime failed") from self._failure
+        for summary in self.summaries():
+            if (
+                int(summary["samples_dropped"])
+                or int(summary["packets_dropped"])
+                or int(summary["packets_send_rejected"])
+                or int(summary["clipped_components"])
+            ):
+                raise RuntimeError(
+                    f"DIFI egress {summary['profile_id']} lost locally accepted IQ"
+                )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for producer in self._producers:
+            try:
+                producer.close()
+            except Exception as exc:
+                self._remember(exc)
+
+    def _remember(self, exc: Exception) -> None:
+        if self._failure is None:
+            self._failure = exc
+
+
 def parse_runtime_plan(plan: dict[str, object]) -> RuntimePlan:
     """Independently revalidate the private gs-client handoff.
 
@@ -337,6 +552,64 @@ def descriptor_for(
         timestamp_kind=profile.timestamp_kind,
         doppler_owner=profile.doppler_owner,
         transforms=transforms,
+    )
+
+
+def live_soapy_post_doppler_descriptor(
+    profile: RuntimeProfile,
+    actual: Mapping[str, Any],
+    *,
+    expected_capture_rate_hz: float,
+    lo_offset_hz: float,
+    channel_rate_hz: float,
+) -> IqStreamDescriptor:
+    """Describe the current receiver's canonical post-Doppler ``chan`` seam.
+
+    The RF centre is derived from the hardware LO readback plus the explicit
+    software LO correction.  The channel sample rate and bandwidth are the
+    realized DSP rate.  Missing or inconsistent readback evidence fails closed.
+    """
+
+    if profile.reference_point is not IqReferencePoint.POST_DOPPLER:
+        raise DifiIqError("the current receiver exposes only the post_doppler DIFI seam")
+    values: dict[str, float] = {}
+    for key, raw in (
+        ("frequency_hz", actual.get("frequency_hz")),
+        ("sample_rate_hz", actual.get("sample_rate_hz")),
+        ("expected_capture_rate_hz", expected_capture_rate_hz),
+        ("lo_offset_hz", lo_offset_hz),
+        ("channel_rate_hz", channel_rate_hz),
+    ):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise DifiIqError(f"live DIFI requires numeric {key}")
+        value = float(raw)
+        if not math.isfinite(value):
+            raise DifiIqError(f"live DIFI requires finite {key}")
+        values[key] = value
+    if values["expected_capture_rate_hz"] <= 0 or values["channel_rate_hz"] <= 0:
+        raise DifiIqError("live DIFI rates must be positive")
+    rate_tolerance = max(0.5, values["expected_capture_rate_hz"] * 1e-9)
+    if not math.isclose(
+        values["sample_rate_hz"],
+        values["expected_capture_rate_hz"],
+        rel_tol=0.0,
+        abs_tol=rate_tolerance,
+    ):
+        raise DifiIqError("Soapy sample-rate readback does not match the realized capture plan")
+    if profile.sample_rate_hz != values["channel_rate_hz"]:
+        raise DifiIqError("DIFI producer rate does not match the realized channel rate")
+    analog_bandwidth = actual.get("bandwidth_hz")
+    if analog_bandwidth is not None:
+        if isinstance(analog_bandwidth, bool) or not isinstance(analog_bandwidth, (int, float)):
+            raise DifiIqError("Soapy bandwidth readback is not numeric")
+        if not math.isfinite(float(analog_bandwidth)) or float(analog_bandwidth) <= 0:
+            raise DifiIqError("Soapy bandwidth readback is not finite and positive")
+        if float(analog_bandwidth) + 0.5 < values["channel_rate_hz"]:
+            raise DifiIqError("Soapy analog bandwidth cannot carry the selected DIFI channel")
+    return descriptor_for(
+        profile,
+        center_frequency_hz=values["frequency_hz"] + values["lo_offset_hz"],
+        bandwidth_hz=values["channel_rate_hz"],
     )
 
 
@@ -457,6 +730,7 @@ class DifiEgressAdapter:
         queued = 0
         offset = 0
         with self._lock:
+            tail_count = 0
             if self._queue:
                 tail = self._queue[-1]
                 capacity = self._max_samples - tail.sample_count
@@ -472,37 +746,51 @@ class DifiEgressAdapter:
                     and current_timestamp.kind is tail_end.kind
                     and abs(_timestamp_ps(current_timestamp) - _timestamp_ps(tail_end)) <= 1
                 ):
-                    count = min(capacity, int(values.size))
-                    payload, clipped = cf32_to_cs16(values[:count])
-                    self._queue[-1] = _EgressChunk(
-                        tail.payload + payload,
-                        tail.timestamp,
-                        tail.sample_count + count,
-                        tail.quality,
-                    )
-                    self.stats.clipped_components += clipped
-                    self.stats.samples_queued += count
-                    queued += count
-                    offset += count
-            while offset < values.size:
-                count = min(self._max_samples, int(values.size) - offset)
-                if len(self._queue) >= self.profile.queue_packets:
-                    remaining = int(values.size) - offset
-                    packets = (remaining + self._max_samples - 1) // self._max_samples
-                    self.stats.packets_dropped += packets
-                    self.stats.samples_dropped += remaining
-                    break
-                part = values[offset : offset + count]
-                payload, clipped = cf32_to_cs16(part)
+                    tail_count = min(capacity, int(values.size))
+            packet_slots = max(0, self.profile.queue_packets - len(self._queue))
+            accepted = min(
+                int(values.size), tail_count + packet_slots * self._max_samples
+            )
+            # Convert the accepted scheduler prefix once. Per-packet numpy
+            # conversion dominated the 2x2 Msps reference path. The bounded
+            # capacity is calculated first, so samples that will drop are
+            # still never converted or allocated.
+            payload = b""
+            if accepted:
+                payload, clipped = cf32_to_cs16(values[:accepted])
+                self.stats.clipped_components += clipped
+            payload_offset = 0
+            if tail_count:
+                tail = self._queue[-1]
+                byte_count = tail_count * 4
+                self._queue[-1] = _EgressChunk(
+                    tail.payload + payload[:byte_count],
+                    tail.timestamp,
+                    tail.sample_count + tail_count,
+                    tail.quality,
+                )
+                self.stats.samples_queued += tail_count
+                queued += tail_count
+                offset += tail_count
+                payload_offset += byte_count
+            while offset < accepted:
+                count = min(self._max_samples, accepted - offset)
+                byte_count = count * 4
+                chunk_payload = payload[payload_offset : payload_offset + byte_count]
                 chunk_timestamp = _timestamp_plus_samples(
                     timestamp, offset, self.profile.sample_rate_hz
                 )
-                self.stats.clipped_components += clipped
-                self._queue.append(_EgressChunk(payload, chunk_timestamp, count, quality))
+                self._queue.append(_EgressChunk(chunk_payload, chunk_timestamp, count, quality))
                 self.stats.packets_queued += 1
                 self.stats.samples_queued += count
                 queued += count
                 offset += count
+                payload_offset += byte_count
+            if accepted < values.size:
+                remaining = int(values.size) - accepted
+                packets = (remaining + self._max_samples - 1) // self._max_samples
+                self.stats.packets_dropped += packets
+                self.stats.samples_dropped += remaining
         return queued
 
     def drain(self, *, max_packets: int | None = None, flush_partial: bool = True) -> int:
@@ -661,6 +949,14 @@ class DifiIngressAdapter:
         if isinstance(received.packet, StandardContextPacket):
             self._require_context_match(received.packet)
         update = self.state.ingest(received)
+        return self._accept_update(update)
+
+    def flush_reorder(self) -> StreamUpdate:
+        """Resolve a final reorder tail; a real gap remains an explicit reset."""
+
+        return self._accept_update(self.state.flush_reorder())
+
+    def _accept_update(self, update: StreamUpdate) -> StreamUpdate:
         if self._on_update is not None:
             self._on_update(update)
         discontinuities = [event for event in update.events if event.kind in _DISCONTINUITIES]
@@ -747,12 +1043,17 @@ class DifiUdpProducer:
     ) -> None:
         if profile.role != "producer":
             raise DifiIqError("UDP producer requires a producer profile")
+        if profile.transport != "udp_ipv4_lab" or not profile.isolated_network:
+            raise DifiIqError(
+                "authenticated DIFI transport requires the supervised tunnel runtime"
+            )
         self.destination = UdpPeer(profile.peer_address, profile.peer_port)
         self.transport = BoundedUdpSender(
             UdpSenderConfig(
                 session_id=session_id,
                 bind=UdpBind(profile.local_address, profile.local_port),
                 allowed_destinations=frozenset({self.destination}),
+                interface_name=profile.interface,
                 path_mtu_bytes=profile.path_mtu,
                 max_packet_bytes=profile.max_datagram_bytes,
                 max_datagrams_per_second=profile.max_packet_rate,
@@ -816,6 +1117,10 @@ class DifiUdpConsumer:
     ) -> None:
         if profile.role != "consumer":
             raise DifiIqError("UDP consumer requires a consumer profile")
+        if profile.transport != "udp_ipv4_lab" or not profile.isolated_network:
+            raise DifiIqError(
+                "authenticated DIFI transport requires the supervised tunnel runtime"
+            )
         peer = UdpPeer(profile.peer_address, profile.peer_port)
         self.transport = BoundedUdpReceiver(
             UdpReceiverConfig(
@@ -823,6 +1128,7 @@ class DifiUdpConsumer:
                 bind=UdpBind(profile.local_address, profile.local_port),
                 allowed_peers=frozenset({peer}),
                 allowed_stream_ids=frozenset({profile.stream_id}),
+                interface_name=profile.interface,
                 max_packet_bytes=profile.max_datagram_bytes,
                 max_datagrams_per_poll=min(256, profile.queue_packets),
                 max_datagrams_per_second=profile.max_packet_rate,
@@ -850,6 +1156,9 @@ class DifiUdpConsumer:
     def drain(self, *, max_packets: int | None = None) -> tuple[IngressChunk, ...]:
         return self.adapter.drain(max_packets=max_packets)
 
+    def flush_reorder(self) -> StreamUpdate:
+        return self.adapter.flush_reorder()
+
     def close(self) -> None:
         self.transport.close()
 
@@ -858,6 +1167,292 @@ class DifiUdpConsumer:
 
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
         self.close()
+
+
+class DifiIngressRuntime:
+    """Supervise one DIFI source and expose bounded nonblocking CF32 reads.
+
+    Any source discontinuity is terminal for this initial live integration.
+    Returning samples across it would require resetting every downstream GNU
+    Radio filter, synchronizer, and deframer atomically, which those generic
+    blocks do not provide.  The source therefore stops releasing IQ and the
+    application supervisor fails the pass.
+    """
+
+    def __init__(
+        self,
+        plan: RuntimePlan,
+        descriptor: IqStreamDescriptor,
+        *,
+        consumer_factory: Callable[..., Any] | None = None,
+        journal_path: Path | None = None,
+    ) -> None:
+        if plan.iq_source != "difi" or plan.source is None:
+            raise DifiIqError("ingress runtime requires one selected DIFI IQ source")
+        if descriptor.profile_id != plan.source.id:
+            raise DifiIqError("ingress descriptor does not match the selected source profile")
+        if descriptor.reference_point is not IqReferencePoint.POST_DOPPLER:
+            raise DifiIqError("the current live receiver accepts only post_doppler DIFI IQ")
+        self.plan = plan
+        self.descriptor = descriptor
+        self._failure: Exception | None = None
+        self._failure_lock = threading.Lock()
+        self._pending: deque[np.ndarray] = deque()
+        self._pending_offset = 0
+        self._pending_samples = 0
+        self._samples_output = 0
+        self._pending_lock = threading.Lock()
+        self._data_ready = threading.Event()
+        self._closed = False
+        self._journal_pending: AcceptedSamples | None = None
+        self._journal_payload = bytearray()
+        self._journal_pending_packets = 0
+        factory = consumer_factory or DifiUdpConsumer
+        try:
+            self.consumer = factory(
+                plan.session_id,
+                plan.source,
+                descriptor,
+                on_update=self._on_update,
+                on_decoder_reset=self._on_reset,
+            )
+            self._journal = (
+                ContinuityJournal(journal_path, self.consumer.adapter.state.policy)
+                if journal_path is not None
+                else None
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def poll(self) -> int:
+        try:
+            accepted = int(self.consumer.poll())
+            if accepted:
+                self._data_ready.set()
+            counters = self.consumer.transport.counters
+            if (
+                counters.stream_rejected
+                or counters.malformed
+                or counters.oversized
+                or counters.rate_limited
+            ):
+                self._remember(DifiIqError("DIFI ingress transport discarded source datagrams"))
+        except Exception as exc:
+            self._remember(exc)
+            accepted = 0
+        self.raise_if_failed()
+        return accepted
+
+    def read(self, max_samples: int, *, wait_timeout_s: float = 0.0) -> np.ndarray:
+        if (
+            not isinstance(max_samples, int)
+            or isinstance(max_samples, bool)
+            or max_samples < 1
+        ):
+            raise DifiIqError("max_samples must be a positive integer")
+        if (
+            not isinstance(wait_timeout_s, (int, float))
+            or isinstance(wait_timeout_s, bool)
+            or not math.isfinite(wait_timeout_s)
+            or not 0.0 <= wait_timeout_s <= 0.1
+        ):
+            raise DifiIqError("wait_timeout_s must be finite and in [0, 0.1]")
+        if self.failed:
+            return np.empty(0, np.complex64)
+        chunks = self.consumer.drain(max_packets=self.consumer.adapter.profile.queue_packets)
+        if not chunks and wait_timeout_s > 0.0:
+            # Prevent an idle GNU scheduler source from busy-spinning. Clear
+            # before checking the queue so a poll racing this edge cannot be
+            # lost: queued_packets wins and skips the wait.
+            self._data_ready.clear()
+            if not self.consumer.adapter.queued_packets and not self.failed:
+                self._data_ready.wait(wait_timeout_s)
+            chunks = self.consumer.drain(
+                max_packets=self.consumer.adapter.profile.queue_packets
+            )
+        with self._pending_lock:
+            if self.failed:
+                return np.empty(0, np.complex64)
+            for chunk in chunks:
+                if chunk.discontinuity_before:
+                    self._remember(DifiIqError("DIFI ingress chunk crosses a discontinuity"))
+                    self._pending.clear()
+                    self._pending_offset = 0
+                    self._pending_samples = 0
+                    return np.empty(0, np.complex64)
+                self._pending.append(chunk.samples)
+                self._pending_samples += len(chunk.samples)
+            count = min(max_samples, self._pending_samples)
+            if count <= 0:
+                return np.empty(0, np.complex64)
+            output = np.empty(count, np.complex64)
+            written = 0
+            while written < count:
+                head = self._pending[0]
+                take = min(count - written, len(head) - self._pending_offset)
+                output[written : written + take] = head[
+                    self._pending_offset : self._pending_offset + take
+                ]
+                written += take
+                self._pending_offset += take
+                if self._pending_offset == len(head):
+                    self._pending.popleft()
+                    self._pending_offset = 0
+            self._samples_output += count
+            self._pending_samples -= count
+            return output
+
+    @property
+    def failed(self) -> bool:
+        with self._failure_lock:
+            return self._failure is not None
+
+    def raise_if_failed(self) -> None:
+        with self._failure_lock:
+            failure = self._failure
+        if failure is not None:
+            raise RuntimeError("DIFI ingress runtime failed") from failure
+
+    def finish(self) -> dict[str, int | str]:
+        if not self._closed:
+            try:
+                self.consumer.flush_reorder()
+            except Exception as exc:
+                self._remember(exc)
+            try:
+                self._flush_journal_samples()
+            except Exception as exc:
+                self._remember(exc)
+        if self.consumer.adapter.queued_packets or self.pending_samples:
+            self._remember(DifiIqError("DIFI ingress stopped with unconsumed IQ"))
+        summary = self.summary()
+        self.close()
+        self.raise_if_failed()
+        return summary
+
+    def summary(self) -> dict[str, int | str]:
+        adapter = self.consumer.adapter.stats
+        transport = self.consumer.transport.counters
+        return {
+            "profile_id": self.descriptor.profile_id,
+            "datagrams_seen": transport.datagrams_seen,
+            "packets_accepted": transport.packets_accepted,
+            "peer_rejected": transport.peer_rejected,
+            "stream_rejected": transport.stream_rejected,
+            "malformed": transport.malformed,
+            "oversized": transport.oversized,
+            "rate_limited": transport.rate_limited,
+            "samples_released": adapter.samples_released,
+            "samples_output": self._samples_output,
+            "samples_dropped": adapter.samples_dropped,
+            "queue_drops": adapter.queue_drops,
+            "decoder_resets": adapter.decoder_resets,
+            "queued_packets": self.consumer.adapter.queued_packets,
+            "pending_samples": self.pending_samples,
+        }
+
+    @property
+    def pending_samples(self) -> int:
+        with self._pending_lock:
+            return self._pending_samples
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        consumer = getattr(self, "consumer", None)
+        if consumer is not None:
+            try:
+                consumer.close()
+            except Exception as exc:
+                self._remember(exc)
+        journal = getattr(self, "_journal", None)
+        if journal is not None:
+            try:
+                self._flush_journal_samples()
+                journal.close()
+            except Exception as exc:
+                self._remember(exc)
+
+    def _on_update(self, update: StreamUpdate) -> None:
+        self._append_journal_update(update)
+        if any(event.kind in _LIVE_INGRESS_FAILURES for event in update.events):
+            kinds = ",".join(
+                event.kind.value
+                for event in update.events
+                if event.kind in _LIVE_INGRESS_FAILURES
+            )
+            self._remember(DifiIqError(f"DIFI ingress discontinuity: {kinds}"))
+
+    def _append_journal_update(self, update: StreamUpdate) -> None:
+        journal = getattr(self, "_journal", None)
+        if journal is None:
+            return
+        if update.events:
+            self._flush_journal_samples()
+            journal.append_update(update)
+            return
+        for sample in update.samples:
+            pending = self._journal_pending
+            mergeable = (
+                pending is not None
+                and pending.output_sample_offset + pending.sample_count
+                == sample.output_sample_offset
+                and pending.sample_rate_hz == sample.sample_rate_hz
+                and pending.generation == sample.generation
+                and pending.context_hash == sample.context_hash
+            )
+            if not mergeable:
+                self._flush_journal_samples()
+                self._journal_pending = sample
+                self._journal_payload.extend(sample.payload)
+                self._journal_pending_packets = 1
+            else:
+                assert pending is not None
+                self._journal_pending = AcceptedSamples(
+                    payload=b"",
+                    sample_count=pending.sample_count + sample.sample_count,
+                    sample_rate_hz=pending.sample_rate_hz,
+                    output_sample_offset=pending.output_sample_offset,
+                    source_timestamp=pending.source_timestamp,
+                    generation=pending.generation,
+                    context_hash=pending.context_hash,
+                )
+                self._journal_payload.extend(sample.payload)
+                self._journal_pending_packets += 1
+            if self._journal_pending_packets >= _JOURNAL_BATCH_PACKETS:
+                self._flush_journal_samples()
+
+    def _flush_journal_samples(self) -> None:
+        pending = self._journal_pending
+        if pending is None:
+            return
+        journal = getattr(self, "_journal", None)
+        if journal is None:
+            raise DifiIqError("DIFI journal batching lost its journal")
+        sample = AcceptedSamples(
+            payload=bytes(self._journal_payload),
+            sample_count=pending.sample_count,
+            sample_rate_hz=pending.sample_rate_hz,
+            output_sample_offset=pending.output_sample_offset,
+            source_timestamp=pending.source_timestamp,
+            generation=pending.generation,
+            context_hash=pending.context_hash,
+        )
+        journal.append_update(StreamUpdate(samples=(sample,)))
+        self._journal_pending = None
+        self._journal_payload.clear()
+        self._journal_pending_packets = 0
+
+    def _on_reset(self, reason: str) -> None:
+        self._remember(DifiIqError(f"DIFI ingress decoder reset required: {reason}"))
+
+    def _remember(self, exc: Exception) -> None:
+        with self._failure_lock:
+            if self._failure is None:
+                self._failure = exc
+        self._data_ready.set()
 
 
 def _parse_profile(raw: object) -> RuntimeProfile:
@@ -972,6 +1567,10 @@ def _parse_profile(raw: object) -> RuntimeProfile:
     return RuntimeProfile(
         id=profile_id,
         role=role,
+        transport=str(transport),
+        isolated_network=isolated,
+        interface=interface,
+        credential_ref=credential if isinstance(credential, str) else None,
         local_address=local_address,
         local_port=local_port,
         peer_address=peer_address,
@@ -1040,7 +1639,9 @@ def _unicast_ipv4(value: Any, name: str) -> str:
 
 __all__ = [
     "DifiEgressAdapter",
+    "DifiEgressRuntime",
     "DifiIngressAdapter",
+    "DifiIngressRuntime",
     "DifiIqError",
     "DifiUdpConsumer",
     "DifiUdpProducer",
@@ -1048,6 +1649,7 @@ __all__ = [
     "EgressStats",
     "IngressChunk",
     "IngressStats",
+    "HostSampleTimeline",
     "IqReferencePoint",
     "IqStreamDescriptor",
     "RuntimePlan",
@@ -1056,6 +1658,7 @@ __all__ = [
     "cf32_to_cs16",
     "cs16_to_cf32",
     "descriptor_for",
+    "live_soapy_post_doppler_descriptor",
     "parse_runtime_plan",
     "require_descriptor_match",
 ]

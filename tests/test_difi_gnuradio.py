@@ -6,26 +6,38 @@ import hashlib
 import json
 import socket
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from difi.codec import DataPacket, ReferencePoint, StandardContextPacket, Timestamp, TimestampType
+from difi.continuity import replay_journal
 from difi.gnuradio import (
     DifiEgressAdapter,
+    DifiEgressRuntime,
     DifiIngressAdapter,
+    DifiIngressRuntime,
     DifiIqError,
     DifiUdpConsumer,
     DifiUdpProducer,
+    HostSampleTimeline,
     TimestampMode,
     cf32_to_cs16,
     cs16_to_cf32,
     descriptor_for,
+    live_soapy_post_doppler_descriptor,
     parse_runtime_plan,
     require_descriptor_match,
 )
 from difi.timebase import SampleClockOrigin, TimeQualityEvidence
-from difi.transport import LocalSendReceipt, ReceivedPacket, StreamKey, UdpPeer
+from difi.transport import (
+    LocalSendReceipt,
+    ReceivedPacket,
+    StreamKey,
+    TransportCounters,
+    UdpPeer,
+)
 
 
 def _profile(profile_id: str, role: str, *, stream_ids: list[int] | None = None) -> dict:
@@ -91,6 +103,14 @@ def _rehash(profile: dict) -> None:
     profile["profile_hash"] = hashlib.sha256(
         json.dumps(content, separators=(",", ":"), sort_keys=True).encode()
     ).hexdigest()
+
+
+def _post_doppler_source_plan():
+    plan = _plan()
+    plan["profiles"][0]["reference_point"] = "post_doppler"
+    plan["profiles"][0]["doppler_owner"] = "producer"
+    _rehash(plan["profiles"][0])
+    return plan
 
 
 def _free_udp_ports() -> tuple[int, int]:
@@ -167,6 +187,39 @@ def test_descriptor_rejects_mismatch_and_double_doppler() -> None:
         replace(descriptor, bandwidth_hz=200_000.1)
 
 
+def test_live_soapy_descriptor_uses_readback_plus_realized_dsp_transform() -> None:
+    raw = _profile("station.tx0", "producer")
+    raw["reference_point"] = "post_doppler"
+    raw["doppler_owner"] = "producer"
+    _rehash(raw)
+    plan = _plan(source=False)
+    plan["sink_profile_ids"] = ["station.tx0"]
+    plan["profiles"] = [raw]
+    profile = parse_runtime_plan(plan).sinks[0]
+    descriptor = live_soapy_post_doppler_descriptor(
+        profile,
+        {
+            "frequency_hz": 401_400_000,
+            "sample_rate_hz": 2_000_000,
+            "bandwidth_hz": 2_000_000,
+        },
+        expected_capture_rate_hz=2_000_000,
+        lo_offset_hz=100_000,
+        channel_rate_hz=1_000_000,
+    )
+    assert descriptor.center_frequency_hz == 401_500_000
+    assert descriptor.bandwidth_hz == descriptor.sample_rate_hz == 1_000_000
+
+    with pytest.raises(DifiIqError, match="sample-rate readback"):
+        live_soapy_post_doppler_descriptor(
+            profile,
+            {"frequency_hz": 401_400_000, "sample_rate_hz": 1_999_000},
+            expected_capture_rate_hz=2_000_000,
+            lo_offset_hz=100_000,
+            channel_rate_hz=1_000_000,
+        )
+
+
 def test_distinct_endpoint_profiles_can_share_one_exact_iq_semantics() -> None:
     parsed = parse_runtime_plan(_plan(source=True, sinks=1))
     assert parsed.source is not None
@@ -178,6 +231,135 @@ def test_distinct_endpoint_profiles_can_share_one_exact_iq_semantics() -> None:
     )
     assert source.profile_id != sink.profile_id
     require_descriptor_match(source, sink)
+
+
+def test_host_timeline_anchors_once_and_advances_only_by_sample_index() -> None:
+    profile = parse_runtime_plan(_plan(source=False, sinks=1)).sinks[0]
+    calls = []
+
+    def clock_ns() -> int:
+        calls.append(None)
+        return 100_000_000_123 + len(calls) * 999_000_000
+
+    timeline = HostSampleTimeline(profile, clock_ns=clock_ns)
+    first = timeline.next(250_000)
+    second = timeline.next(750_000)
+    third = timeline.next(1)
+    assert len(calls) == 1
+    assert first == Timestamp(TimestampType.POSIX, 100, 999_000_123_000)
+    assert second == Timestamp(TimestampType.POSIX, 101, 249_000_123_000)
+    assert third == Timestamp(TimestampType.POSIX, 101, 999_000_123_000)
+    assert timeline.samples_timed == 1_000_001
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("timestamp_mode", "hardware_required", "hardware_required"),
+        ("timestamp_epoch", "utc", "POSIX epoch"),
+    ],
+)
+def test_live_host_timeline_refuses_unproved_time_contracts(
+    field: str, value: str, match: str
+) -> None:
+    raw = _profile("station.tx0", "producer")
+    raw[field] = value
+    _rehash(raw)
+    plan = _plan(source=False)
+    plan["sink_profile_ids"] = ["station.tx0"]
+    plan["profiles"] = [raw]
+    with pytest.raises(DifiIqError, match=match):
+        HostSampleTimeline(parse_runtime_plan(plan).sinks[0])
+
+
+class _FakeProducer:
+    def __init__(self, _session_id, profile, descriptor) -> None:
+        self.sent = []
+        self.closed = False
+        self.adapter = DifiEgressAdapter(
+            profile,
+            descriptor,
+            lambda packet: (
+                self.sent.append(packet) or LocalSendReceipt(True, False, 108, "local only")
+            ),
+        )
+
+    def offer(self, samples, *, timestamp):
+        return self.adapter.offer(samples, timestamp=timestamp)
+
+    def poll(self, *, max_packets, flush_partial):
+        return self.adapter.drain(max_packets=max_packets, flush_partial=flush_partial)
+
+    def flush(self, *, max_packets):
+        return self.adapter.drain(max_packets=max_packets, flush_partial=True)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_supervised_egress_fans_out_one_timeline_and_flushes() -> None:
+    plan = parse_runtime_plan(_plan(source=False, sinks=2))
+    descriptors = tuple(
+        descriptor_for(profile, center_frequency_hz=401_500_000, bandwidth_hz=1_000_000)
+        for profile in plan.sinks
+    )
+    runtime = DifiEgressRuntime(
+        plan,
+        descriptors,
+        producer_factory=_FakeProducer,
+        clock_ns=lambda: 100_000_000_000,
+    )
+    assert runtime.offer(np.zeros(7, np.complex64)) == 7
+    assert runtime.offer(np.zeros(13, np.complex64)) == 13
+    assert runtime.poll() == 2
+    summaries = runtime.finish()
+    assert all(summary["samples_offered"] == 20 for summary in summaries)
+    assert all(summary["packets_locally_sent"] == 1 for summary in summaries)
+    for producer in runtime.producers:
+        data = [packet for packet in producer.sent if isinstance(packet, DataPacket)]
+        assert len(data) == 1
+        assert data[0].timestamp == Timestamp(TimestampType.POSIX, 100, 0)
+        assert producer.closed is True
+
+
+def test_supervised_egress_consumes_scheduler_input_then_surfaces_loss() -> None:
+    plan = parse_runtime_plan(_plan(source=False, sinks=1))
+    descriptors = (
+        descriptor_for(
+            plan.sinks[0], center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+        ),
+    )
+    runtime = DifiEgressRuntime(
+        plan,
+        descriptors,
+        producer_factory=_FakeProducer,
+        clock_ns=lambda: 100_000_000_000,
+    )
+    # Queue holds 40 samples. The scheduler-facing call still consumes all 60;
+    # the supervised poll is where the pass fails on the explicit loss.
+    assert runtime.offer(np.zeros(60, np.complex64)) == 60
+    with pytest.raises(RuntimeError, match="lost locally accepted IQ"):
+        runtime.poll()
+    runtime.close()
+
+
+def test_supervised_egress_treats_cs16_clipping_as_integrity_failure() -> None:
+    plan = parse_runtime_plan(_plan(source=False, sinks=1))
+    descriptors = (
+        descriptor_for(
+            plan.sinks[0], center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+        ),
+    )
+    runtime = DifiEgressRuntime(
+        plan,
+        descriptors,
+        producer_factory=_FakeProducer,
+        clock_ns=lambda: 100_000_000_000,
+    )
+    runtime.offer(np.array([2 + 0j], np.complex64))
+    with pytest.raises(RuntimeError, match="lost locally accepted IQ"):
+        runtime.poll()
+    runtime.close()
 
 
 def test_egress_never_blocks_and_counts_bounded_queue_loss() -> None:
@@ -201,6 +383,32 @@ def test_egress_never_blocks_and_counts_bounded_queue_loss() -> None:
         DataPacket,
         DataPacket,
     ]
+
+
+def test_vectorized_egress_fills_partial_tail_without_converting_dropped_suffix() -> None:
+    profile = parse_runtime_plan(_plan(source=False, sinks=1)).sinks[0]
+    descriptor = descriptor_for(profile, center_frequency_hz=401_500_000, bandwidth_hz=200_000)
+    sent = []
+
+    def send(packet):
+        sent.append(packet)
+        return LocalSendReceipt(True, False, 100, "local only")
+
+    adapter = DifiEgressAdapter(profile, descriptor, send)
+    timestamp = Timestamp(TimestampType.POSIX, 100, 0)
+    assert adapter.offer(np.zeros(10, np.complex64), timestamp=timestamp) == 10
+    follow = np.concatenate(
+        (np.zeros(30, np.complex64), np.full(20, 2 + 0j, np.complex64))
+    )
+    assert adapter.offer(
+        follow,
+        timestamp=Timestamp(TimestampType.POSIX, 100, 10_000_000),
+    ) == 30
+    assert adapter.stats.samples_dropped == 20
+    assert adapter.stats.clipped_components == 0
+    assert adapter.drain() == 2
+    data = [packet for packet in sent if isinstance(packet, DataPacket)]
+    assert [len(packet.payload) for packet in data] == [80, 80]
     assert sent[0].context_changed is True
     assert sent[1].timestamp.fractional_picoseconds == 0
     assert sent[2].timestamp.fractional_picoseconds == 20_000_000
@@ -388,6 +596,201 @@ def test_ingress_rejects_context_descriptor_drift() -> None:
         adapter.ingest(_received(packet))
 
 
+class _FakeConsumer:
+    def __init__(
+        self,
+        session_id,
+        profile,
+        descriptor,
+        *,
+        on_update,
+        on_decoder_reset,
+    ) -> None:
+        self.adapter = DifiIngressAdapter(
+            session_id,
+            profile,
+            descriptor,
+            on_update=on_update,
+            on_decoder_reset=on_decoder_reset,
+        )
+        self.transport = SimpleNamespace(counters=TransportCounters())
+        self.incoming = []
+        self.closed = False
+
+    def poll(self) -> int:
+        incoming, self.incoming = self.incoming, []
+        for received in incoming:
+            self.transport.counters.datagrams_seen += 1
+            self.transport.counters.packets_accepted += 1
+            self.adapter.ingest(received)
+        return len(incoming)
+
+    def drain(self, *, max_packets):
+        return self.adapter.drain(max_packets=max_packets)
+
+    def flush_reorder(self):
+        return self.adapter.flush_reorder()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _context() -> StandardContextPacket:
+    return StandardContextPacket(
+        7,
+        0,
+        Timestamp(TimestampType.POSIX, 100, 0),
+        True,
+        ReferencePoint.IF,
+        1_000_000,
+        0,
+        401_500_000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1_000_000,
+    )
+
+
+def test_live_ingress_reads_bounded_cf32_without_soapy() -> None:
+    plan = parse_runtime_plan(_post_doppler_source_plan())
+    assert plan.source is not None
+    descriptor = descriptor_for(
+        plan.source, center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+    )
+    runtime = DifiIngressRuntime(plan, descriptor, consumer_factory=_FakeConsumer)
+    samples = np.arange(8, dtype=np.float32).astype(np.complex64) / 16
+    payload, _ = cf32_to_cs16(samples)
+    runtime.consumer.incoming.extend(
+        [_received(_context()), _received(DataPacket(7, 0, _context().timestamp, payload))]
+    )
+    assert runtime.poll() == 2
+    np.testing.assert_array_equal(runtime.read(3), samples[:3])
+    np.testing.assert_array_equal(runtime.read(20), samples[3:])
+    summary = runtime.finish()
+    assert summary["samples_output"] == 8
+    assert summary["pending_samples"] == 0
+    assert runtime.consumer.closed is True
+
+
+def test_live_ingress_journals_every_released_span_when_recording(tmp_path) -> None:
+    plan = parse_runtime_plan(_post_doppler_source_plan())
+    assert plan.source is not None
+    descriptor = descriptor_for(
+        plan.source, center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+    )
+    journal = tmp_path / "capture.cf32.events.jsonl"
+    runtime = DifiIngressRuntime(
+        plan,
+        descriptor,
+        consumer_factory=_FakeConsumer,
+        journal_path=journal,
+    )
+    samples = np.arange(8, dtype=np.float32).astype(np.complex64) / 16
+    payload, _ = cf32_to_cs16(samples)
+    runtime.consumer.incoming.extend(
+        [_received(_context()), _received(DataPacket(7, 0, _context().timestamp, payload))]
+    )
+    runtime.poll()
+    np.testing.assert_array_equal(runtime.read(20), samples)
+    runtime.finish()
+
+    timeline = replay_journal(journal)
+    assert timeline.output_samples == len(samples)
+    assert sum(span.sample_count for span in timeline.sample_spans) == len(samples)
+
+
+def test_live_ingress_batches_packet_rate_journal_records(tmp_path) -> None:
+    plan = parse_runtime_plan(_post_doppler_source_plan())
+    assert plan.source is not None
+    descriptor = descriptor_for(
+        plan.source, center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+    )
+    journal = tmp_path / "capture.cf32.events.jsonl"
+    runtime = DifiIngressRuntime(
+        plan,
+        descriptor,
+        consumer_factory=_FakeConsumer,
+        journal_path=journal,
+    )
+    runtime.consumer.incoming.append(_received(_context()))
+    runtime.poll()
+    for index in range(130):
+        timestamp = Timestamp(TimestampType.POSIX, 100, index * 1_000_000)
+        runtime.consumer.incoming.append(
+            _received(DataPacket(7, index % 16, timestamp, b"\x00\x00\x00\x00"))
+        )
+        runtime.poll()
+        assert runtime.read(1).size == 1
+    runtime.finish()
+
+    timeline = replay_journal(journal)
+    assert timeline.output_samples == 130
+    assert len(timeline.sample_spans) == 3
+
+
+def test_live_ingress_fails_before_releasing_data_without_context() -> None:
+    plan = parse_runtime_plan(_post_doppler_source_plan())
+    assert plan.source is not None
+    descriptor = descriptor_for(
+        plan.source, center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+    )
+    runtime = DifiIngressRuntime(plan, descriptor, consumer_factory=_FakeConsumer)
+    runtime.consumer.incoming.append(
+        _received(DataPacket(7, 0, _context().timestamp, b"\x00\x00\x00\x00"))
+    )
+    with pytest.raises(RuntimeError, match="ingress runtime failed"):
+        runtime.poll()
+    assert runtime.read(10).size == 0
+    runtime.close()
+
+
+def test_live_ingress_fails_on_wrong_stream_from_the_selected_peer() -> None:
+    plan = parse_runtime_plan(_post_doppler_source_plan())
+    assert plan.source is not None
+    descriptor = descriptor_for(
+        plan.source, center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+    )
+    runtime = DifiIngressRuntime(plan, descriptor, consumer_factory=_FakeConsumer)
+    runtime.consumer.transport.counters.stream_rejected = 1
+    with pytest.raises(RuntimeError, match="ingress runtime failed"):
+        runtime.poll()
+    runtime.close()
+
+
+def test_live_ingress_never_releases_post_gap_samples() -> None:
+    plan = parse_runtime_plan(_post_doppler_source_plan())
+    assert plan.source is not None
+    descriptor = descriptor_for(
+        plan.source, center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+    )
+    runtime = DifiIngressRuntime(plan, descriptor, consumer_factory=_FakeConsumer)
+    runtime.consumer.incoming.extend(
+        [
+            _received(_context()),
+            _received(DataPacket(7, 0, _context().timestamp, b"\x00\x00\x00\x00")),
+        ]
+    )
+    runtime.poll()
+    np.testing.assert_array_equal(runtime.read(1), np.array([0j], np.complex64))
+    runtime.consumer.incoming.append(
+        _received(
+            DataPacket(
+                7,
+                1,
+                Timestamp(TimestampType.POSIX, 100, 3_000_000),
+                b"\x00\x01\x00\x01",
+            )
+        )
+    )
+    with pytest.raises(RuntimeError, match="ingress runtime failed"):
+        runtime.poll()
+    assert runtime.read(10).size == 0
+    runtime.close()
+
+
 def test_hardware_required_context_requires_utc_epoch() -> None:
     raw = _profile("cloud.rx", "consumer")
     raw["timestamp_mode"] = "hardware_required"
@@ -423,6 +826,9 @@ def test_bounded_udp_runtime_round_trips_context_gated_iq() -> None:
     producer_port, consumer_port = _free_udp_ports()
     plan_value = _plan(source=True, sinks=1)
     consumer_raw, producer_raw = plan_value["profiles"]
+    loopback_interface = socket.if_indextoname(1)
+    consumer_raw["interface"] = loopback_interface
+    producer_raw["interface"] = loopback_interface
     consumer_raw["local_port"] = consumer_port
     consumer_raw["peer_port"] = producer_port
     producer_raw["local_port"] = producer_port
@@ -458,3 +864,20 @@ def test_bounded_udp_runtime_round_trips_context_gated_iq() -> None:
         chunks = consumer.drain()
     assert len(chunks) == 2
     np.testing.assert_array_equal(np.concatenate([chunk.samples for chunk in chunks]), samples)
+
+
+def test_raw_runtime_never_silently_downgrades_authenticated_transport() -> None:
+    raw = _profile("station.tx0", "producer")
+    raw["transport"] = "authenticated_tunnel"
+    raw["isolated_network"] = False
+    raw["credential_ref"] = "systemd-credential:difi-cloud-out"
+    _rehash(raw)
+    plan_value = _plan(source=False)
+    plan_value["sink_profile_ids"] = ["station.tx0"]
+    plan_value["profiles"] = [raw]
+    plan = parse_runtime_plan(plan_value)
+    descriptor = descriptor_for(
+        plan.sinks[0], center_frequency_hz=401_500_000, bandwidth_hz=1_000_000
+    )
+    with pytest.raises(DifiIqError, match="supervised tunnel"):
+        DifiUdpProducer(plan.session_id, plan.sinks[0], descriptor)

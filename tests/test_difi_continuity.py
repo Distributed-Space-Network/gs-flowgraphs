@@ -182,6 +182,25 @@ def test_journal_is_exclusive_suffix_constrained_and_closed_state_is_final(tmp_p
         ContinuityJournal(path, _POLICY)
 
 
+def test_journal_enforces_its_file_bound_while_writing(tmp_path: Path) -> None:
+    reference = _journal_path(tmp_path, "reference")
+    with ContinuityJournal(reference, _POLICY):
+        pass
+    header_bytes = reference.stat().st_size
+
+    bounded = _journal_path(tmp_path, "bounded")
+    journal = ContinuityJournal(bounded, _POLICY, max_file_bytes=header_bytes + 1)
+    update = DifiStreamState(_POLICY).ingest(_received(_context()))
+    with pytest.raises(ContinuityJournalError, match="file bound"):
+        journal.append_update(update)
+    assert bounded.stat().st_size == header_bytes
+
+    too_small = _journal_path(tmp_path, "too-small")
+    with pytest.raises(ContinuityJournalError, match="file bound"):
+        ContinuityJournal(too_small, _POLICY, max_file_bytes=1)
+    assert not too_small.exists()
+
+
 def test_writer_rejects_noncontiguous_samples_oversized_detail_and_missing_epoch(
     tmp_path: Path,
 ) -> None:

@@ -58,6 +58,7 @@ from _soapy import (
     make_source,
     merge_sdr_params,
     open_analog_bandwidth,
+    readback_soapy_settings,
     sdr_env,
     tune_below,
 )
@@ -72,9 +73,18 @@ from native_framing.types import FrameResult, IntegrityStatus, Polarity, SymbolI
 # (e.g. ``satellites.core.gr_satellites_flowgraph``); confirm on the bench.
 from satellites.core import gr_satellites_flowgraph
 
+from difi.gnuradio import (
+    DifiEgressRuntime,
+    DifiIngressRuntime,
+    RuntimePlan,
+    descriptor_for,
+    live_soapy_post_doppler_descriptor,
+)
+
 _log = logging.getLogger("gr_satellites_rx")
 _FRAME_QUEUE_CAPACITY_FRAMES = 1024
 _FRAME_QUEUE_CAPACITY_BYTES = 16 * 1024 * 1024
+_SyncBlock = getattr(gr, "sync_block", gr.basic_block)
 # Decode is fully backend-driven: demod params present -> the ONE backend-specified demod
 # (built via the modem registry); only a NORAD -> gr-satellites alone. There is no
 # brute-force fallback bank (GS_FALLBACK_DEMODS is deprecated and unused).
@@ -148,6 +158,51 @@ class _FrameSink(gr.basic_block):
         return self._q.stats()
 
 
+class _DifiEgressSink(_SyncBlock):
+    """Consume every scheduler vector while handing it to bounded DIFI queues."""
+
+    def __init__(self, runtime: DifiEgressRuntime) -> None:
+        _SyncBlock.__init__(
+            self,
+            name="difi_egress_sink",
+            in_sig=[np.complex64],
+            out_sig=None,
+        )
+        self._runtime = runtime
+
+    def work(self, input_items, _output_items) -> int:  # type: ignore[no-untyped-def]
+        # DifiEgressRuntime.offer never raises into the scheduler. It remembers
+        # the first error and the supervised application loop reports it.
+        return self._runtime.offer(input_items[0])
+
+
+class _DifiIngressSource(_SyncBlock):
+    """Release only continuity-approved DIFI IQ into the live graph."""
+
+    def __init__(self) -> None:
+        _SyncBlock.__init__(
+            self,
+            name="difi_ingress_source",
+            in_sig=None,
+            out_sig=[np.complex64],
+        )
+        self._runtime: DifiIngressRuntime | None = None
+
+    def attach(self, runtime: DifiIngressRuntime) -> None:
+        if self._runtime is not None:
+            raise RuntimeError("DIFI ingress source is already attached")
+        self._runtime = runtime
+
+    def work(self, _input_items, output_items) -> int:  # type: ignore[no-untyped-def]
+        if self._runtime is None:
+            return 0
+        samples = self._runtime.read(len(output_items[0]), wait_timeout_s=0.005)
+        if not len(samples):
+            return 0
+        output_items[0][: len(samples)] = samples
+        return len(samples)
+
+
 class _SatContext:
     def __init__(
         self,
@@ -167,6 +222,8 @@ class _SatContext:
         no_decode_reason: str = "",
         shadow_enabled: bool = False,
         frame_sinks=None,
+        difi_egress: DifiEgressRuntime | None = None,
+        difi_ingress: DifiIngressRuntime | None = None,
     ) -> None:
         self.tb = tb
         self.src = src
@@ -200,6 +257,8 @@ class _SatContext:
         # reported as an ordinary successful decode pass: the operator sees a green pass and
         # no frames, with nothing saying why. The app puts these on the `ready` event.
         self._no_decode_reason = no_decode_reason
+        self._difi_egress = difi_egress
+        self._difi_ingress = difi_ingress
 
     @property
     def framing(self) -> str:
@@ -216,7 +275,14 @@ class _SatContext:
         return self._no_decode_reason
 
     def start(self) -> None:
-        self.tb.start()
+        try:
+            self.tb.start()
+        except BaseException:
+            if self._difi_egress is not None:
+                self._difi_egress.close()
+            if self._difi_ingress is not None:
+                self._difi_ingress.close()
+            raise
 
     def stop(self) -> None:
         # Just stop the graph. The cf32 is on disk (unbuffered sink); the view artifacts
@@ -227,6 +293,36 @@ class _SatContext:
 
     def wait(self) -> None:
         self.tb.wait()
+
+    def poll_difi(self) -> int:
+        count = self._difi_egress.poll() if self._difi_egress is not None else 0
+        if self._difi_ingress is not None:
+            count += self._difi_ingress.poll()
+        return count
+
+    def finish_difi(self) -> dict[str, object]:
+        result: dict[str, object] = {}
+        if self._difi_egress is not None:
+            result["egress"] = list(self._difi_egress.finish())
+        if self._difi_ingress is not None:
+            result["ingress"] = self._difi_ingress.finish()
+        return result
+
+    def difi_status(self) -> dict[str, object]:
+        result: dict[str, object] = {}
+        if self._difi_egress is not None:
+            result["egress"] = list(self._difi_egress.summaries())
+        if self._difi_ingress is not None:
+            result["ingress"] = self._difi_ingress.summary()
+        return result
+
+    @property
+    def iq_source(self) -> str:
+        return "difi" if self._difi_ingress is not None else "soapy"
+
+    @property
+    def owns_doppler(self) -> bool:
+        return self._difi_ingress is None
 
     def drain_frames(self) -> list[_DecodedFrame]:
         # Each frame tagged with the engine that produced it (kept separate so we know who
@@ -658,7 +754,12 @@ def _synthetic_satyaml_path(satellite, params: dict | None, frequency_hz: float)
 
 
 def build_satellites_rx(
-    args, satellite: str, sample_rate: float, params: dict | None = None
+    args,
+    satellite: str,
+    sample_rate: float,
+    params: dict | None = None,
+    *,
+    difi_plan: RuntimePlan | None = None,
 ) -> _SatContext:
     """Build an RX flowgraph for ``satellite``: gr-satellites if it has a SatYAML
     decoder for the bird, otherwise the configured fallback demods. Either way the
@@ -672,55 +773,74 @@ def build_satellites_rx(
     BENCH-PENDING: confirm the gr_satellites_flowgraph constructor signature and the
     decoded-frame message port name against the installed gr-satellites version.
     """
-    env = sdr_env()  # station-wide GS_SDR_* (antenna/gain/lo-offset/ppm/dc-removal/rate)
-    # The SDR samples at the capture rate (XTRX can't stream the narrow channel rate), so
-    # decimate to the CHANNEL rate ONCE and feed everything (recorder, gr-satellites, the
-    # fallback demods) from it. The channel must be wide enough for the bird's symbol rate
-    # (≥ a few samples/symbol) — a 50 kBd bird needs more than the 48 kHz default, else
-    # symbol_sync gets sps<1 — so size it from the backend's symbol_rate_hz, capped at the
-    # capture rate. Low-baud birds stay at the requested --sample-rate (~MB/min recording).
-    sym = symbol_rate_hz_of(params)  # baud/baudrate/symbol_rate_hz — interchangeable
-    want_channel = max(float(sample_rate), CHANNEL_OVERSAMPLE * sym)
-    sdr_rate, _ = capture_plan(env["capture_rate_hz"], want_channel)
-    channel_rate = channel_rate_for(float(sample_rate), sym, sdr_rate)
-    decimate = channel_rate < sdr_rate
-    # AUTO LO offset: dodge the DC/LO spike off the bird (no per-pass config — we know the
-    # frequency). tune_below puts the carrier at +lo_offset at baseband; the software rotator
-    # (make_lo_rotator) shifts it to DC and the decimator's LPF rejects the spike left at
-    # -lo_offset. Honors an explicit GS_SDR_LO_OFFSET, else a 100 kHz default (docs/12 Phase 1).
-    lo = auto_lo_offset(
-        sdr_rate, channel_rate, env["lo_offset_hz"], default_offset_hz=DEFAULT_LO_OFFSET_HZ
-    )
     tb = gr.top_block("gr_satellites_rx")
-    src = make_source(args.sdr_args)  # centralized gr-soapy signature (see _soapy)
-    src.set_sample_rate(0, sdr_rate)
-    open_analog_bandwidth(src, sdr_rate)  # widen analog BW so the +lo_offset carrier survives
-    tune_below(src, float(args.center_freq_hz), lo)  # LO to center-lo_offset (plain; no BB CORDIC)
-    sdr_applied = configure_soapy_source(src, merge_sdr_params(params))  # antenna+gain (else deaf)
-    sdr_applied.update(apply_corrections(src, ppm=env["ppm"], dc_removal=env["dc_removal"]))
-    # Front-end plan — the ONE line that says what the RX actually did this pass (so a
-    # mis-deployed offset / mis-sized channel is never silent again). lo != 0 now means the
-    # SOFTWARE rotator dodges the spike (works on the XTRX, unlike the old hardware BB offset).
-    _log.info(
-        "front-end: center=%.0f Hz lo_offset=%.0f Hz (%s, sw-rotator) | capture=%.0f Hz "
-        "channel=%.0f Hz decimate=%s | dc_removal=%s",
-        float(args.center_freq_hz),
-        lo,
-        "ON-CENTER" if not lo else "OFFSET",
-        sdr_rate,
-        channel_rate,
-        decimate,
-        env["dc_removal"],
-    )
-
-    # Software LO+Doppler rotator right after the source (at the capture rate): brings the
-    # +lo_offset carrier to DC and is the mid-pass Doppler NCO (set_doppler → set_phase_inc).
-    rotator = make_lo_rotator(sdr_rate, lo, 0.0)
-    tb.connect(src, rotator)
-    chan = rotator
-    if decimate:
-        chan = make_decimator(sdr_rate, channel_rate)
-        tb.connect(rotator, chan)
+    sym = symbol_rate_hz_of(params)
+    difi_ingress_source: _DifiIngressSource | None = None
+    difi_ingress_descriptor = None
+    if difi_plan is not None and difi_plan.iq_source == "difi":
+        if difi_plan.source is None or difi_plan.sinks:
+            raise ValueError("live DIFI ingress requires one source and no relay sinks")
+        channel_rate = float(difi_plan.source.sample_rate_hz)
+        if sym and channel_rate < CHANNEL_OVERSAMPLE * sym:
+            raise ValueError("DIFI source sample rate is too low for the selected symbol rate")
+        sdr_rate = channel_rate
+        lo = 0.0
+        decimate = False
+        rotator = None
+        sdr_applied: dict = {}
+        difi_ingress_descriptor = descriptor_for(
+            difi_plan.source,
+            center_frequency_hz=float(args.center_freq_hz),
+            bandwidth_hz=channel_rate,
+        )
+        difi_ingress_source = _DifiIngressSource()
+        src = difi_ingress_source
+        chan = src
+        _log.info(
+            "front-end: DIFI source=%s seam=post_doppler center=%.0f Hz channel=%.0f Hz",
+            difi_plan.source.id,
+            float(args.center_freq_hz),
+            channel_rate,
+        )
+    else:
+        if difi_plan is not None and difi_plan.iq_source != "soapy":
+            raise ValueError("this live receiver does not support the selected IQ source")
+        env = sdr_env()
+        want_channel = max(float(sample_rate), CHANNEL_OVERSAMPLE * sym)
+        sdr_rate, _ = capture_plan(env["capture_rate_hz"], want_channel)
+        channel_rate = channel_rate_for(float(sample_rate), sym, sdr_rate)
+        decimate = channel_rate < sdr_rate
+        lo = auto_lo_offset(
+            sdr_rate,
+            channel_rate,
+            env["lo_offset_hz"],
+            default_offset_hz=DEFAULT_LO_OFFSET_HZ,
+        )
+        src = make_source(args.sdr_args)
+        src.set_sample_rate(0, sdr_rate)
+        open_analog_bandwidth(src, sdr_rate)
+        tune_below(src, float(args.center_freq_hz), lo)
+        sdr_applied = configure_soapy_source(src, merge_sdr_params(params))
+        sdr_applied.update(
+            apply_corrections(src, ppm=env["ppm"], dc_removal=env["dc_removal"])
+        )
+        _log.info(
+            "front-end: center=%.0f Hz lo_offset=%.0f Hz (%s, sw-rotator) | capture=%.0f Hz "
+            "channel=%.0f Hz decimate=%s | dc_removal=%s",
+            float(args.center_freq_hz),
+            lo,
+            "ON-CENTER" if not lo else "OFFSET",
+            sdr_rate,
+            channel_rate,
+            decimate,
+            env["dc_removal"],
+        )
+        rotator = make_lo_rotator(sdr_rate, lo, 0.0)
+        tb.connect(src, rotator)
+        chan = rotator
+        if decimate:
+            chan = make_decimator(sdr_rate, channel_rate)
+            tb.connect(rotator, chan)
 
     # Pre-demod IQ capture FIRST (the priority): it taps the channel independently of the
     # decoder, so a decoder problem never costs us the recording. At the CHANNEL rate.
@@ -947,6 +1067,59 @@ def build_satellites_rx(
         native_deframer_available=native_profile_available,
         native_live=native_live,
     )
+    # DIFI egress is another independent fan-out from the canonical channel.
+    # The current graph has a combined LO+Doppler rotator before channelization,
+    # so only post_doppler is an honest live seam.  Runtime queues never block
+    # this scheduler branch; local loss is surfaced by ctx.poll_difi().
+    difi_egress = None
+    if difi_plan is not None and difi_plan.sinks:
+        if difi_plan.iq_source != "soapy" or difi_plan.source is not None:
+            raise ValueError("this live receiver currently supports only Soapy-to-DIFI egress")
+        actual = readback_soapy_settings(src)
+        descriptors = tuple(
+            live_soapy_post_doppler_descriptor(
+                profile,
+                actual,
+                expected_capture_rate_hz=sdr_rate,
+                lo_offset_hz=lo,
+                channel_rate_hz=channel_rate,
+            )
+            for profile in difi_plan.sinks
+        )
+        try:
+            difi_egress = DifiEgressRuntime(difi_plan, descriptors)
+            tb.connect(chan, _DifiEgressSink(difi_egress))
+        except BaseException:
+            if difi_egress is not None:
+                difi_egress.close()
+            raise
+        _log.info(
+            "DIFI egress: profiles=%s seam=post_doppler rate=%.0f center=%.6f",
+            ",".join(profile.id for profile in difi_plan.sinks),
+            channel_rate,
+            descriptors[0].center_frequency_hz,
+        )
+
+    difi_ingress = None
+    if difi_ingress_descriptor is not None:
+        if difi_plan is None or difi_ingress_source is None:
+            raise RuntimeError("internal DIFI ingress construction mismatch")
+        journal_path = (
+            recorder.iq_path.with_name(recorder.iq_path.name + ".events.jsonl")
+            if recorder is not None
+            else None
+        )
+        difi_ingress = DifiIngressRuntime(
+            difi_plan,
+            difi_ingress_descriptor,
+            journal_path=journal_path,
+        )
+        try:
+            difi_ingress_source.attach(difi_ingress)
+        except BaseException:
+            difi_ingress.close()
+            raise
+
     # Decoupled model: both decode libraries run off our one demod, so there are no valves to gate
     # (valve_ours/valve_grsat stay None → drain_frames just collects + dedups; the race_winner
     # gating it still carries is dormant unless a future path re-introduces valves).
@@ -964,6 +1137,8 @@ def build_satellites_rx(
         no_decode_reason=reason,
         shadow_enabled=bool(fallbacks) and (bool(grsat_deframers) or fg is not None),
         frame_sinks=frame_sinks,
+        difi_egress=difi_egress,
+        difi_ingress=difi_ingress,
     )
 
 
