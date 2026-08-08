@@ -143,7 +143,7 @@ def test_native_packages_import_from_a_staged_install_only(tmp_path: Path) -> No
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
 
-    package_names = ("native_framing", "native_lora", "native_telemetry")
+    package_names = ("difi", "native_framing", "native_lora", "native_telemetry")
     code = (
         "import importlib, pathlib, sys; "
         f"root = pathlib.Path({str(staged)!r}).resolve(); "

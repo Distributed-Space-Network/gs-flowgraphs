@@ -102,6 +102,11 @@ install(
   DESTINATION ${GS_APPS_INSTALL_DIR}
   FILES_MATCHING PATTERN "*.py"
 )
+install(
+  DIRECTORY apps/difi
+  DESTINATION ${GS_APPS_INSTALL_DIR}
+  FILES_MATCHING PATTERN "*.py"
+)
 
 # add_subdirectory(lib) — reserved for future C++ blocks
 # add_subdirectory(grc) — reserved for GRC-authored flowgraphs

@@ -18,7 +18,9 @@ from native_framing.registry import REGISTRY
 from native_framing.types import SymbolInput
 
 _NOISE_SYMBOLS_PER_PROFILE = 16_384
-_ALL_PROFILE_CPU_BUDGET_SECONDS = 20.0
+# This is a cross-host algorithmic guard, not the station-class Linux benchmark.
+# Keep enough headroom for traced Windows runs while still catching large regressions.
+_ALL_PROFILE_CPU_BUDGET_SECONDS = 25.0
 _ALL_PROFILE_TRACED_PEAK_BYTES = 8 * 1024 * 1024
 _RA_256_CPU_BUDGET_SECONDS = 12.0
 _RA_256_TRACED_PEAK_BYTES = 4 * 1024 * 1024
@@ -44,13 +46,9 @@ def test_all_native_profiles_have_bounded_noise_cpu_memory_and_state() -> None:
         for profile in REGISTRY.profiles:
             decoder = build_decoder(profile.advertised_label)
             if profile.symbol_input is SymbolInput.HARD_BITS:
-                symbols = rng.integers(
-                    0, 2, _NOISE_SYMBOLS_PER_PROFILE, dtype=np.uint8
-                )
+                symbols = rng.integers(0, 2, _NOISE_SYMBOLS_PER_PROFILE, dtype=np.uint8)
             else:
-                symbols = rng.choice(
-                    np.asarray([-1.0, 1.0]), _NOISE_SYMBOLS_PER_PROFILE
-                )
+                symbols = rng.choice(np.asarray([-1.0, 1.0]), _NOISE_SYMBOLS_PER_PROFILE)
             decoder.push(symbols)
             assert decoder.retained_symbols <= decoder.max_retained_symbols
             assert decoder.max_retained_symbols <= profile.max_retained_symbols

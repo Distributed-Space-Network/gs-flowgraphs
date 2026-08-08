@@ -46,4 +46,4 @@ extend-exclude = [
 select = ["E", "F", "I", "UP", "B", "SIM", "NPY"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["gfsk_ax25"]
+known-first-party = ["difi", "gfsk_ax25"]
