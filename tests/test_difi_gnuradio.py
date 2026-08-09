@@ -322,6 +322,15 @@ def test_supervised_egress_fans_out_one_timeline_and_flushes() -> None:
     summaries = runtime.finish()
     assert all(summary["samples_offered"] == 20 for summary in summaries)
     assert all(summary["packets_locally_sent"] == 1 for summary in summaries)
+    assert all(summary["samples_locally_sent"] == 20 for summary in summaries)
+    assert all(
+        summary["source_timestamp_kind"] == int(TimestampType.POSIX)
+        for summary in summaries
+    )
+    assert all(summary["first_source_integer_seconds"] == 100 for summary in summaries)
+    assert all(summary["first_source_fractional_picoseconds"] == 0 for summary in summaries)
+    assert all(summary["end_source_integer_seconds"] == 100 for summary in summaries)
+    assert all(summary["end_source_fractional_picoseconds"] == 20_000_000 for summary in summaries)
     for producer in runtime.producers:
         versions = [packet for packet in producer.sent if isinstance(packet, VersionContextPacket)]
         assert versions == [
@@ -693,6 +702,11 @@ def test_live_ingress_reads_bounded_cf32_without_soapy() -> None:
     summary = runtime.finish()
     assert summary["samples_output"] == 8
     assert summary["pending_samples"] == 0
+    assert summary["source_timestamp_kind"] == int(TimestampType.POSIX)
+    assert summary["first_source_integer_seconds"] == 100
+    assert summary["first_source_fractional_picoseconds"] == 0
+    assert summary["end_source_integer_seconds"] == 100
+    assert summary["end_source_fractional_picoseconds"] == 8_000_000
     assert runtime.consumer.closed is True
 
 

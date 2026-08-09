@@ -247,8 +247,11 @@ class EgressStats:
     packets_queued: int = 0
     packets_dropped: int = 0
     packets_locally_sent: int = 0
+    samples_locally_sent: int = 0
     packets_send_rejected: int = 0
     clipped_components: int = 0
+    first_source_timestamp: Timestamp | None = None
+    end_source_timestamp: Timestamp | None = None
 
 
 @dataclass(slots=True)
@@ -259,6 +262,8 @@ class IngressStats:
     samples_dropped: int = 0
     queue_drops: int = 0
     decoder_resets: int = 0
+    first_source_timestamp: Timestamp | None = None
+    end_source_timestamp: Timestamp | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,9 +453,11 @@ class DifiEgressRuntime:
                     "packets_queued": stats.packets_queued,
                     "packets_dropped": stats.packets_dropped,
                     "packets_locally_sent": stats.packets_locally_sent,
+                    "samples_locally_sent": stats.samples_locally_sent,
                     "packets_send_rejected": stats.packets_send_rejected,
                     "clipped_components": stats.clipped_components,
                     "queued_packets": producer.adapter.queued_packets,
+                    **_source_window_summary(stats),
                 }
             )
         return tuple(output)
@@ -851,6 +858,12 @@ class DifiEgressAdapter:
             receipt = self._send(packet)
             if receipt.locally_accepted:
                 self.stats.packets_locally_sent += 1
+                self.stats.samples_locally_sent += chunk.sample_count
+                if self.stats.first_source_timestamp is None:
+                    self.stats.first_source_timestamp = chunk.timestamp
+                self.stats.end_source_timestamp = _timestamp_plus_samples(
+                    chunk.timestamp, chunk.sample_count, self.descriptor.sample_rate_hz
+                )
                 sent += 1
             else:
                 self.stats.packets_send_rejected += 1
@@ -1018,6 +1031,13 @@ class DifiIngressAdapter:
                 self._pending_reset = False
                 self.stats.sample_packets_released += 1
                 self.stats.samples_released += accepted.sample_count
+                if self.stats.first_source_timestamp is None:
+                    self.stats.first_source_timestamp = accepted.source_timestamp
+                self.stats.end_source_timestamp = _timestamp_plus_samples(
+                    accepted.source_timestamp,
+                    accepted.sample_count,
+                    accepted.sample_rate_hz,
+                )
         if queue_drop:
             self.stats.decoder_resets += 1
             if self._on_decoder_reset is not None:
@@ -1382,6 +1402,7 @@ class DifiIngressRuntime:
             "decoder_resets": adapter.decoder_resets,
             "queued_packets": self.consumer.adapter.queued_packets,
             "pending_samples": self.pending_samples,
+            **_source_window_summary(adapter),
         }
 
     @property
@@ -1635,10 +1656,35 @@ def _transport_burst(profile: RuntimeProfile) -> int:
     return min(profile.max_packet_rate, profile.queue_packets + context_packets + 1)
 
 
-def _timestamp_plus_samples(timestamp: Timestamp, samples: int, rate: int) -> Timestamp:
+def _timestamp_plus_samples(timestamp: Timestamp, samples: int, rate: int | float) -> Timestamp:
+    rate_hz = int(rate)
+    if rate_hz != rate or rate_hz <= 0:
+        raise DifiIqError("sample rate must be a positive integer in hertz")
     total = _timestamp_ps(timestamp)
-    total += (samples * 1_000_000_000_000) // rate
+    total += (samples * 1_000_000_000_000) // rate_hz
     return Timestamp(timestamp.kind, total // 1_000_000_000_000, total % 1_000_000_000_000)
+
+
+def _source_window_summary(stats: EgressStats | IngressStats) -> dict[str, int]:
+    first = stats.first_source_timestamp
+    end = stats.end_source_timestamp
+    if first is None or end is None:
+        return {
+            "source_timestamp_kind": 0,
+            "first_source_integer_seconds": 0,
+            "first_source_fractional_picoseconds": 0,
+            "end_source_integer_seconds": 0,
+            "end_source_fractional_picoseconds": 0,
+        }
+    if first.kind is not end.kind:
+        raise DifiIqError("DIFI source window changed timestamp epoch")
+    return {
+        "source_timestamp_kind": int(first.kind),
+        "first_source_integer_seconds": first.integer_seconds,
+        "first_source_fractional_picoseconds": first.fractional_picoseconds,
+        "end_source_integer_seconds": end.integer_seconds,
+        "end_source_fractional_picoseconds": end.fractional_picoseconds,
+    }
 
 
 def _timestamp_ps(timestamp: Timestamp) -> int:
