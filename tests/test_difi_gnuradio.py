@@ -323,6 +323,8 @@ def test_supervised_egress_fans_out_one_timeline_and_flushes() -> None:
     assert all(summary["samples_offered"] == 20 for summary in summaries)
     assert all(summary["packets_locally_sent"] == 1 for summary in summaries)
     assert all(summary["samples_locally_sent"] == 20 for summary in summaries)
+    assert all(summary["packets_remote_delivery_confirmed"] == 0 for summary in summaries)
+    assert all(summary["samples_remote_delivery_confirmed"] == 0 for summary in summaries)
     assert all(
         summary["source_timestamp_kind"] == int(TimestampType.POSIX)
         for summary in summaries
@@ -348,6 +350,43 @@ def test_supervised_egress_fans_out_one_timeline_and_flushes() -> None:
         assert len(data) == 1
         assert data[0].timestamp == Timestamp(TimestampType.POSIX, 100, 0)
         assert producer.closed is True
+
+
+def test_egress_distinguishes_remote_confirmation_from_local_submission() -> None:
+    profile = parse_runtime_plan(_plan(source=False, sinks=1)).sinks[0]
+    descriptor = descriptor_for(profile, center_frequency_hz=401_500_000, bandwidth_hz=200_000)
+    adapter = DifiEgressAdapter(
+        profile,
+        descriptor,
+        lambda _packet: LocalSendReceipt(True, True, 108, "test peer confirmed"),
+    )
+
+    assert adapter.offer(
+        np.zeros(4, np.complex64),
+        timestamp=Timestamp(TimestampType.POSIX, 100, 0),
+    ) == 4
+    assert adapter.drain(flush_partial=True) == 1
+    assert adapter.stats.packets_locally_sent == 1
+    assert adapter.stats.samples_locally_sent == 4
+    assert adapter.stats.packets_remote_delivery_confirmed == 1
+    assert adapter.stats.samples_remote_delivery_confirmed == 4
+
+
+def test_egress_rejects_impossible_remote_confirmation_receipt() -> None:
+    profile = parse_runtime_plan(_plan(source=False, sinks=1)).sinks[0]
+    descriptor = descriptor_for(profile, center_frequency_hz=401_500_000, bandwidth_hz=200_000)
+    adapter = DifiEgressAdapter(
+        profile,
+        descriptor,
+        lambda _packet: LocalSendReceipt(False, True, 0, "contradictory receipt"),
+    )
+    adapter.offer(
+        np.zeros(4, np.complex64),
+        timestamp=Timestamp(TimestampType.POSIX, 100, 0),
+    )
+
+    with pytest.raises(DifiIqError, match="did not accept locally"):
+        adapter.drain(flush_partial=True)
 
 
 def test_supervised_egress_consumes_scheduler_input_then_surfaces_loss() -> None:

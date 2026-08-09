@@ -248,6 +248,8 @@ class EgressStats:
     packets_dropped: int = 0
     packets_locally_sent: int = 0
     samples_locally_sent: int = 0
+    packets_remote_delivery_confirmed: int = 0
+    samples_remote_delivery_confirmed: int = 0
     packets_send_rejected: int = 0
     clipped_components: int = 0
     first_source_timestamp: Timestamp | None = None
@@ -454,6 +456,12 @@ class DifiEgressRuntime:
                     "packets_dropped": stats.packets_dropped,
                     "packets_locally_sent": stats.packets_locally_sent,
                     "samples_locally_sent": stats.samples_locally_sent,
+                    "packets_remote_delivery_confirmed": (
+                        stats.packets_remote_delivery_confirmed
+                    ),
+                    "samples_remote_delivery_confirmed": (
+                        stats.samples_remote_delivery_confirmed
+                    ),
                     "packets_send_rejected": stats.packets_send_rejected,
                     "clipped_components": stats.clipped_components,
                     "queued_packets": producer.adapter.queued_packets,
@@ -833,6 +841,7 @@ class DifiEgressAdapter:
                 chunk = self._queue.popleft()
             if not self._version_sent:
                 receipt = self._send(self._version_context(chunk.timestamp))
+                _validate_send_receipt(receipt)
                 self._version_sequence = (self._version_sequence + 1) & 0xF
                 if not receipt.locally_accepted:
                     self.stats.packets_send_rejected += 1
@@ -841,6 +850,7 @@ class DifiEgressAdapter:
                 self._version_sent = True
             if self._context_due(chunk.timestamp):
                 receipt = self._send(self._context(chunk.timestamp, chunk.quality))
+                _validate_send_receipt(receipt)
                 self._context_sequence = (self._context_sequence + 1) & 0xF
                 if not receipt.locally_accepted:
                     self.stats.packets_send_rejected += 1
@@ -856,6 +866,7 @@ class DifiEgressAdapter:
                 chunk.payload,
             )
             receipt = self._send(packet)
+            _validate_send_receipt(receipt)
             if receipt.locally_accepted:
                 self.stats.packets_locally_sent += 1
                 self.stats.samples_locally_sent += chunk.sample_count
@@ -864,6 +875,9 @@ class DifiEgressAdapter:
                 self.stats.end_source_timestamp = _timestamp_plus_samples(
                     chunk.timestamp, chunk.sample_count, self.descriptor.sample_rate_hz
                 )
+                if receipt.remote_delivery_confirmed:
+                    self.stats.packets_remote_delivery_confirmed += 1
+                    self.stats.samples_remote_delivery_confirmed += chunk.sample_count
                 sent += 1
             else:
                 self.stats.packets_send_rejected += 1
@@ -1685,6 +1699,13 @@ def _source_window_summary(stats: EgressStats | IngressStats) -> dict[str, int]:
         "end_source_integer_seconds": end.integer_seconds,
         "end_source_fractional_picoseconds": end.fractional_picoseconds,
     }
+
+
+def _validate_send_receipt(receipt: LocalSendReceipt) -> None:
+    if not isinstance(receipt, LocalSendReceipt):
+        raise DifiIqError("DIFI transport returned an invalid send receipt")
+    if receipt.remote_delivery_confirmed and not receipt.locally_accepted:
+        raise DifiIqError("DIFI transport confirmed a datagram it did not accept locally")
 
 
 def _timestamp_ps(timestamp: Timestamp) -> int:
