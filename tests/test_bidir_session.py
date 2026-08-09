@@ -9,7 +9,15 @@ import _soapy
 import _soapy_tx
 import cubesat_gfsk_endurosat_bidir as bidir
 import pytest
-from _bidir_session import BidirAdapterUnavailable, select_bidir_adapter
+from _bidir_session import (
+    BidirAdapterUnavailable,
+    LimeCompositeConfig,
+    LimeCompositeError,
+    LimeCompositeLifecycle,
+    LimeSessionMode,
+    LimeSessionState,
+    select_bidir_adapter,
+)
 
 
 class _Adapter:
@@ -200,4 +208,166 @@ def test_legacy_constructor_keeps_gain_validation_before_device_open(monkeypatch
         ("merge-tx", params),
         ("named-tx", {"sdr_gains": {"PAD": 12.0}}),
         ("device", raw),
+    ]
+
+
+class _FakeLimeDevice:
+    def __init__(self, *, fail_on: str = "") -> None:
+        self.events: list[str] = []
+        self.fail_on = fail_on
+
+    def _event(self, value: str) -> None:
+        self.events.append(value)
+        if value == self.fail_on:
+            raise RuntimeError(f"injected {value} failure")
+
+    def configure(self, config: LimeCompositeConfig) -> None:
+        self._event(
+            f"configure:{config.device_id}:{config.sample_rate_hz:.0f}:"
+            f"{config.rx_path}:{config.tx_path}"
+        )
+
+    def setup_stream(
+        self, direction: str, sample_format: str, channels: tuple[int, ...]
+    ) -> object:
+        self._event(f"setup:{direction}:{sample_format}:{channels}")
+        return f"{direction}-handle"
+
+    def activate_stream(self, handle: object) -> None:
+        self._event(f"activate:{handle}")
+
+    def deactivate_stream(self, handle: object) -> None:
+        self._event(f"deactivate:{handle}")
+
+    def close_stream(self, handle: object) -> None:
+        self._event(f"close:{handle}")
+
+    def close_device(self) -> None:
+        self._event("close:device")
+
+
+def _lime_config(mode: LimeSessionMode) -> LimeCompositeConfig:
+    return LimeCompositeConfig(
+        device_id="lime-xtrx-01",
+        sdr_args="driver=limesuiteng,serial=000000000e5dd893",
+        mode=mode,
+        sample_rate_hz=2_000_000.0,
+        sample_format="CS16",
+        rx_channels=(0,),
+        tx_channels=(1,),
+        rx_path="LNAH",
+        tx_path="BAND1",
+    )
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "driver=limesuiteng",
+        "driver=xtrx,serial=01",
+        "driver=limesuiteng,driver=xtrx,serial=01",
+        "driver=limesuiteng,serial=",
+    ],
+)
+def test_lime_composite_requires_one_exact_ng_serial(selector: str) -> None:
+    values = _lime_config(LimeSessionMode.LEGACY_SHARED_TR)
+    with pytest.raises(ValueError):
+        LimeCompositeConfig(
+            device_id=values.device_id,
+            sdr_args=selector,
+            mode=values.mode,
+            sample_rate_hz=values.sample_rate_hz,
+            sample_format=values.sample_format,
+            rx_channels=values.rx_channels,
+            tx_channels=values.tx_channels,
+            rx_path=values.rx_path,
+            tx_path=values.tx_path,
+        )
+
+
+def test_lime_shared_tr_retains_both_handles_and_waits_for_explicit_rx_resume() -> None:
+    device = _FakeLimeDevice()
+    lifecycle = LimeCompositeLifecycle(_lime_config(LimeSessionMode.LEGACY_SHARED_TR), device)
+
+    lifecycle.start()
+    lifecycle.begin_tx()
+    lifecycle.end_tx()
+    assert lifecycle.state is LimeSessionState.RX_SUSPENDED
+    lifecycle.resume_rx()
+    lifecycle.close()
+
+    assert device.events == [
+        "configure:lime-xtrx-01:2000000:LNAH:BAND1",
+        "setup:rx:CS16:(0,)",
+        "setup:tx:CS16:(1,)",
+        "activate:rx-handle",
+        "deactivate:rx-handle",
+        "activate:tx-handle",
+        "deactivate:tx-handle",
+        "activate:rx-handle",
+        "deactivate:rx-handle",
+        "close:tx-handle",
+        "close:rx-handle",
+        "close:device",
+    ]
+    assert lifecycle.state is LimeSessionState.CLOSED
+
+
+def test_lime_simultaneous_mode_activates_cold_handles_once_and_closes_tx_first() -> None:
+    device = _FakeLimeDevice()
+    lifecycle = LimeCompositeLifecycle(_lime_config(LimeSessionMode.SIMULTANEOUS), device)
+
+    lifecycle.start()
+    lifecycle.begin_tx()
+    lifecycle.end_tx()
+    lifecycle.resume_rx()
+    lifecycle.close()
+    lifecycle.close()
+
+    assert device.events == [
+        "configure:lime-xtrx-01:2000000:LNAH:BAND1",
+        "setup:rx:CS16:(0,)",
+        "setup:tx:CS16:(1,)",
+        "activate:rx-handle",
+        "activate:tx-handle",
+        "deactivate:tx-handle",
+        "deactivate:rx-handle",
+        "close:tx-handle",
+        "close:rx-handle",
+        "close:device",
+    ]
+
+
+def test_lime_ambiguous_tx_activation_is_faulted_and_deactivated_on_close() -> None:
+    device = _FakeLimeDevice(fail_on="activate:tx-handle")
+    lifecycle = LimeCompositeLifecycle(_lime_config(LimeSessionMode.SIMULTANEOUS), device)
+
+    with pytest.raises(LimeCompositeError, match="activation failed"):
+        lifecycle.start()
+    assert lifecycle.state is LimeSessionState.FAULTED
+    lifecycle.close()
+
+    assert "deactivate:tx-handle" in device.events
+    assert "deactivate:rx-handle" in device.events
+    assert device.events[-3:] == ["close:tx-handle", "close:rx-handle", "close:device"]
+
+
+def test_lime_cold_setup_failure_closes_prior_handle_and_device() -> None:
+    device = _FakeLimeDevice(fail_on="setup:tx:CS16:(1,)")
+
+    with pytest.raises(LimeCompositeError, match="cold Lime direction setup failed"):
+        LimeCompositeLifecycle(_lime_config(LimeSessionMode.SIMULTANEOUS), device)
+
+    assert device.events[-2:] == ["close:rx-handle", "close:device"]
+
+
+def test_lime_cold_configuration_failure_closes_device_without_stream_setup() -> None:
+    device = _FakeLimeDevice(fail_on="configure:lime-xtrx-01:2000000:LNAH:BAND1")
+
+    with pytest.raises(LimeCompositeError, match="cold Lime direction setup failed"):
+        LimeCompositeLifecycle(_lime_config(LimeSessionMode.LEGACY_SHARED_TR), device)
+
+    assert device.events == [
+        "configure:lime-xtrx-01:2000000:LNAH:BAND1",
+        "close:device",
     ]
