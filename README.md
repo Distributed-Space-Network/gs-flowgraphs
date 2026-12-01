@@ -46,14 +46,27 @@ it rather than reimplement it: `satellite_rx.py` is a spawn-contract app that ru
 gr-satellites for a selected `satellite` (SatYAML id) and emits decoded frames, via
 the `gnuradio_satellites.py` bridge. **It is disabled by default in production**
 (`GS_GRSAT_LIVE` is unset) because the bench integration has deadlocked/crashed and starved the IQ
-recorder. With it disabled, a known modem still demodulates and records channel IQ, but a framing
-without a local native deframer (AX.100, USP, Mobitex, …) reports `no deframer` and produces no
-frames. Native replacements are deferred to
-[`../docs/native_grsat_framing_implementation_plan.md`](../docs/native_grsat_framing_implementation_plan.md).
+recorder. The native receive path has a separate evaluation gate. If no eligible decoder is
+built for the requested framing, the station can still record IQ. See the
+[native framing plan](../docs/native_grsat_framing_implementation_plan.md) for per-profile status.
 Design + licensing (gr-satellites GPLv3; *not* the AGPL
 gr-satnogs/satnogs-client): see `../docs/07-multi-mission-framing.md`. The EnduroSat
 mission keeps its dedicated, tested `dsp` path (`cubesat_gfsk_ax25_rx.py
 --framing endurosat`).
+
+## Reuse a receive format across missions
+
+Select the installed format by its framing label in the reservation; a new satellite ID
+or frequency does not require a decoder change. For a new fixed-length binary FSK format
+using the supported transforms, add one reviewed JSON file to
+[`apps/native_framing/formats/`](apps/native_framing/formats/). CMake installs it with the
+decoder. No Python registration, per-satellite TOML entry, or new waveform binary is needed.
+These profiles are RX-only and evaluation-gated.
+
+[`thybolt.json`](apps/native_framing/formats/thybolt.json) is a working descriptor. The
+[format guide](../docs/release-evidence/native-framing/fixed-formats.md) explains the sync,
+FEC, CRC and payload fields; the [Thybolt runbook](../docs/release-evidence/native-framing/thybolt.md)
+gives the installed-replay command and expected payload hash.
 
 ## Universal modem + framing (docs/08)
 

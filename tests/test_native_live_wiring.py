@@ -9,7 +9,7 @@ _APPS = Path(__file__).parents[1] / "apps"
 
 def test_gnuradio_live_path_is_explicitly_gated_and_streaming() -> None:
     source = (_APPS / "gnuradio_satellites.py").read_text(encoding="utf-8")
-    assert 'os.environ.get("GS_NATIVE_FRAMING_LIVE"' in source
+    assert "native_live = native_live_enabled()" in source
     assert "self._native_decoders.append(" in source
     assert "decoder.push(fresh.copy())" in source
     assert "decoder.flush()" in source

@@ -186,6 +186,10 @@ def to_grsatellites_framing(label) -> str | None:
     low = s.lower()
     if low in _NO_GRSAT:
         return None
+    from native_framing.registry import fixed_formats_for
+
+    if fixed_formats_for((s,)):
+        return None  # repository-owned wire descriptions have no gr-satellites constructor
     return _GRSAT_LABEL.get(low, s)
 
 

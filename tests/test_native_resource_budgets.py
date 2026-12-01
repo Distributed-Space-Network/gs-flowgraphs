@@ -42,7 +42,7 @@ def test_all_native_profiles_have_bounded_noise_cpu_memory_and_state() -> None:
     rng = np.random.default_rng(0x5A7E)
 
     def exercise() -> None:
-        assert len(REGISTRY.profiles) == 28
+        assert REGISTRY.profiles
         for profile in REGISTRY.profiles:
             decoder = build_decoder(profile.advertised_label)
             if profile.symbol_input is SymbolInput.HARD_BITS:

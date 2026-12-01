@@ -97,19 +97,19 @@ def _fm_afsk_capture(
 
 def test_all_advertised_labels_have_one_registry_and_ledger_disposition():
     profiles = advertised_profiles()
-    assert tuple(profiles) == framings.GRSATELLITES_FRAMINGS
-    assert len(profiles) == len(set(profiles)) == 28
+    upstream = {name for name, profile in profiles.items() if profile.fixed_format is None}
+    assert upstream == set(framings.GRSATELLITES_FRAMINGS)
     assert all(profile.disposition in DecodeDisposition for profile in profiles.values())
 
     with _LEDGER.open(newline="", encoding="utf-8") as stream:
         framing_rows = [
             row
             for row in csv.DictReader(stream)
-            if row["label"] in framings.GRSATELLITES_FRAMINGS
+            if row["label"] in profiles
         ]
     labels = [row["label"] for row in framing_rows]
-    assert labels == list(framings.GRSATELLITES_FRAMINGS)
-    assert len(labels) == len(set(labels)) == 28
+    assert set(labels) == set(profiles)
+    assert len(labels) == len(profiles)
 
 
 def test_registry_rejects_cross_profile_alias_collisions():

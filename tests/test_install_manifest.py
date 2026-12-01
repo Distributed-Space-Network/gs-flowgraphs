@@ -21,6 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 APPS = ROOT / "apps"
 CMAKELISTS = ROOT / "CMakeLists.txt"
@@ -162,3 +164,30 @@ def test_native_packages_import_from_a_staged_install_only(tmp_path: Path) -> No
         timeout=30,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_cmake_installs_fixed_formats_and_discovers_new_data_only_profile(tmp_path: Path) -> None:
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("CMake unavailable")
+    build, staged = tmp_path / "build", tmp_path / "installed"
+    subprocess.run([cmake, "-S", str(CMAKELISTS.parent), "-B", str(build),
+                    f"-DGS_APPS_INSTALL_DIR={staged}"], check=True, capture_output=True)
+    subprocess.run([cmake, "--install", str(build)], check=True, capture_output=True)
+    formats = staged / "native_framing" / "formats"
+    for spec in (APPS / "native_framing" / "formats").glob("*.json"):
+        assert (formats / spec.name).read_bytes() == spec.read_bytes()
+    example = Path(__file__).parent / "fixtures" / "fixed_format_example" / "crc_arc.json"
+    assert not (formats / example.name).exists()  # tests aren't shipped
+    shutil.copy2(example, formats)
+    check = """
+import sys, numpy as np
+sys.path.insert(0, sys.argv[1])
+from native_framing.registry import build_decoder
+from flowgraph_runtime_check import supported_framings
+assert 'Example ARC' in supported_framings(environment={'GS_NATIVE_FRAMING_LIVE': '1'})
+bits = np.unpackbits(np.frombuffer(bytes.fromhex('00a6cafe3dbb31323334353637383921'), np.uint8))
+(result,) = build_decoder('Lab demo').push(2.0 * bits - 1)
+assert result.payload == b'345678'
+"""
+    subprocess.run([sys.executable, "-I", "-c", check, str(staged)], cwd=tmp_path, check=True)

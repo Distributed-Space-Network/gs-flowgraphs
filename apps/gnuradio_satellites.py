@@ -39,6 +39,7 @@ from _fallback_select import (  # pure, testable, no GNU Radio
     CHANNEL_OVERSAMPLE,
     channel_rate_for,
     grsat_live_enabled,
+    native_live_enabled,
     no_decode_reason,
     requested_framings,
     should_build_demod,
@@ -581,6 +582,7 @@ def _build_fallbacks(
                 mod_index=mod_index,
                 channel_bw_hz=channel_bw_hz,
                 collect_hard=collect_hard,
+                framing_labels=labels if native_enabled else (),
             )
         except Exception as e:  # noqa: BLE001 — one bad demod must not sink the rest/recording
             _log.warning("fallback demod %s@%s failed to build (%s); skipping", kind, rate, e)
@@ -872,12 +874,7 @@ def build_satellites_rx(
         differential = None  # absent/garbage → PSK demod keeps its robust default
     mode = _backend_mode(params)  # (modulation, symbol_rate) when both present
     grsat_live = grsat_live_enabled()
-    native_live = os.environ.get("GS_NATIVE_FRAMING_LIVE", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    native_live = native_live_enabled()
     if not grsat_live:
         _log.info(
             "gr-satellites decode gated off (GS_GRSAT_LIVE unset → the recorder can never be "

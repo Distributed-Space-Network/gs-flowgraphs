@@ -17,7 +17,7 @@ from pathlib import Path
 from types import ModuleType
 
 import tomllib
-from _fallback_select import grsat_live_enabled
+from _fallback_select import grsat_live_enabled, native_live_enabled
 
 OPTIONAL_MODULES = frozenset({"dvbs2rx"})
 
@@ -40,6 +40,7 @@ def supported_framings(*, environment: dict[str, str] | None = None) -> list[str
         str(label)
         for label, profile in advertised.items()
         if getattr(profile, "decoder_factory", None) is not None
+        and (getattr(profile, "fixed_format", None) is None or native_live_enabled(environment))
     )
     if grsat_live_enabled(environment):
         flowgraph = importlib.import_module(
@@ -290,6 +291,14 @@ def check_runtime(
     checks = [_check_import(name, importer) for name in required_modules]
     actions = _annotate_import_checks(checks, contract, system_python=system_python)
     checks.extend(_check_recorder_safety(importer))
+    try:
+        error = importer("native_framing.registry").FIXED_CATALOGUE_ERROR
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    catalogue = {"check": "registry:fixed-frame-catalogue", "ok": error is None}
+    if error is not None:
+        catalogue["error"] = error
+    checks.append(catalogue)
     try:
         demodulators = importer("satellites.components.demodulators")
         builder = demodulators.fsk_demodulator

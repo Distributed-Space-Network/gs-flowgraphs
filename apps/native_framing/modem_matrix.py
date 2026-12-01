@@ -146,6 +146,11 @@ def plan_native_rx_pairing(
             "unknown modulation",
             symbol_input=profile.symbol_input,
         )
+    if profile.fixed_format is not None and not (spec.family == "fsk" and spec.order == 2):
+        return _rejected(
+            execution, framing, modulation, f"{profile.advertised_label} requires binary FSK",
+            symbol_input=profile.symbol_input,
+        )
     try:
         channel_rate = select_channel_rate(
             sample_rate_hz,

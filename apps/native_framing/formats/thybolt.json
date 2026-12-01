@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "canonical": "thybolt",
+  "label": "Thybolt PDOT",
+  "aliases": ["PDOT"],
+  "sync_hex": "50444f54",
+  "wire_bytes": 510,
+  "convolutional": "NASA-DSN uninverted",
+  "randomizer": "CCSDS",
+  "crc": "CRC-16/CCITT-FALSE",
+  "crc_range": [0, 202],
+  "crc_offset": 202,
+  "crc_byte_order": "big",
+  "payload_range": [0, 202],
+  "fsk_mod_index": 3.0
+}

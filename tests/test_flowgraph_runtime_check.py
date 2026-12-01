@@ -10,6 +10,8 @@ import pytest
 def _module(name: str) -> ModuleType:
     module = ModuleType(name)
     module.__file__ = f"/opt/gs-flowgraphs/bin/{name.replace('.', '/')}.py"
+    if name == "native_framing.registry":
+        module.FIXED_CATALOGUE_ERROR = None
     if name == "satellites.components.demodulators":
         module.fsk_demodulator = lambda *args, **kwargs: object()  # type: ignore[attr-defined]
     if name == "_fallback_select":

@@ -9,9 +9,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from native_framing.fixed_format import FixedFormat
 
 
 class SymbolInput(str, Enum):
@@ -129,6 +132,7 @@ class FramingProfile:
     parameters: Mapping[str, ParameterSpec] = field(default_factory=dict)
     decoder_factory: DecoderFactory | None = None
     encoder_factory: EncoderFactory | None = None
+    fixed_format: FixedFormat | None = None
 
     def __post_init__(self) -> None:
         canonical = self.canonical.strip().lower()

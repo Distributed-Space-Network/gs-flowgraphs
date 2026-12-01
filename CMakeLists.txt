@@ -90,7 +90,7 @@ install(
 install(
   DIRECTORY apps/native_framing
   DESTINATION ${GS_APPS_INSTALL_DIR}
-  FILES_MATCHING PATTERN "*.py"
+  FILES_MATCHING PATTERN "*.py" PATTERN "formats/*.json"
 )
 install(
   DIRECTORY apps/native_lora

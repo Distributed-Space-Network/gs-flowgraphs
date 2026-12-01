@@ -9,8 +9,13 @@ License: GPLv3 (see ``../../COPYING``).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 
+from framings import normalize_framing
+
+from native_framing.fixed_format import FORMATS_DIR, FixedFormat, load_fixed_profiles
 from native_framing.profiles.ao40 import build_ao40_uncoded
 from native_framing.profiles.ao40_fec import build_ao40_fec, build_ao40_fec_short
 from native_framing.profiles.ax25 import build_ax25, build_ax25_g3ruh
@@ -67,6 +72,8 @@ class ProfileRegistry:
             by_advertised[profile.advertised_label] = profile
             for alias in (profile.canonical, profile.advertised_label, *profile.aliases):
                 key = alias.casefold()
+                if profile.fixed_format is not None and normalize_framing(alias) is not None:
+                    raise ValueError(f"{alias!r} already routes to a local legacy decoder")
                 prior = by_alias.get(key)
                 if prior is not None and prior is not profile:
                     raise ValueError(
@@ -770,7 +777,18 @@ _PROFILES = (
     ),
 )
 
-REGISTRY = ProfileRegistry(_PROFILES)
+
+def _installed_registry(directory: Path) -> tuple[ProfileRegistry, str | None]:
+    # Treat a versioned descriptor catalogue as a unit: an ambiguous/broken deploy must
+    # neither guess an alias winner nor take the existing station decoders offline.
+    try:
+        return ProfileRegistry((*_PROFILES, *load_fixed_profiles(directory))), None
+    except (ValueError, OSError) as exc:
+        logging.getLogger(__name__).error("fixed-frame catalogue disabled: %s", exc)
+        return ProfileRegistry(_PROFILES), str(exc)
+
+
+REGISTRY, FIXED_CATALOGUE_ERROR = _installed_registry(FORMATS_DIR)
 
 
 def advertised_profiles() -> Mapping[str, FramingProfile]:
@@ -779,6 +797,21 @@ def advertised_profiles() -> Mapping[str, FramingProfile]:
 
 def resolve_profile(label: object) -> FramingProfile | None:
     return REGISTRY.resolve(label)
+
+
+def fixed_formats_for(labels: Iterable[str]) -> tuple[FixedFormat, ...]:
+    return tuple(
+        p.fixed_format for label in labels
+        if (p := resolve_profile(label)) is not None and p.fixed_format is not None
+    )
+
+
+def shared_fsk_default(formats: tuple[FixedFormat, ...], fallback: float) -> float:
+    """One demodulator per RF group; never let profile order choose its deviation."""
+    values = {spec.fsk_mod_index for spec in formats}
+    if len(values) > 1:
+        raise ValueError("fixed-frame profiles disagree on FSK deviation; specify mod_index")
+    return next(iter(values), fallback)
 
 
 def build_decoder(

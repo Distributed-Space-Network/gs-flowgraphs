@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "canonical": "example_arc",
+  "label": "Example ARC",
+  "aliases": ["Lab demo"],
+  "sync_hex": "00a6cafe",
+  "wire_bytes": 12,
+  "convolutional": "none",
+  "randomizer": "none",
+  "crc": "CRC-16/ARC",
+  "crc_range": [2, 11],
+  "crc_offset": 0,
+  "crc_byte_order": "little",
+  "payload_range": [4, 10],
+  "fsk_mod_index": 0.8
+}

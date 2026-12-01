@@ -141,3 +141,29 @@ def test_usp_and_endurosat_share_one_demod_with_soft_and_hard_consumers(monkeypa
     assert fallbacks[0]._legacy_framings == ("EnduroSat",)
     assert [label for label, _profile, _decoder in fallbacks[1]._native_decoders] == ["USP"]
     assert connections == [(soft_tap, fallbacks[1]._sink)]
+
+
+def test_thybolt_reservation_connects_one_deviation_aware_soft_tap(monkeypatch):
+    runtime = _load_runtime_module(monkeypatch)
+    soft = object()
+    frontend = ModuleType("gnuradio_gfsk")
+
+    def connect_demod(_tb, _src, _fs, profile, **kwargs):
+        assert profile.mod_index == 3.0
+        assert not kwargs["collect_hard"] and not kwargs["adaptive_centering"]
+        return None, soft
+
+    frontend.connect_gfsk_demod = connect_demod
+    frontend.connect_afsk_demod = frontend.connect_psk_demod = None
+    frontend.SoftSymbolSink = object
+    monkeypatch.setitem(sys.modules, "gnuradio_gfsk", frontend)
+    connections = []
+    tb = SimpleNamespace(connect=lambda src, sink: connections.append((src, sink)))
+    fallbacks, tap = runtime._build_fallbacks(
+        tb, object(), 48_000, modes=[("fsk", 2_400)], framing="Thybolt PDOT",
+        native_enabled=True,
+    )
+    assert tap is soft
+    (fallback,) = fallbacks
+    assert connections == [(soft, fallback._sink)]
+    assert [profile.canonical for _, profile, _ in fallback._native_decoders] == ["thybolt"]

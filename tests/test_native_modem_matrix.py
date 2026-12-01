@@ -87,7 +87,7 @@ def test_historical_satnogs_pairings_have_executable_native_live_plans(
 
 
 def test_every_advertised_profile_has_truthful_live_and_postpass_evaluation_plan() -> None:
-    assert len(REGISTRY.profiles) == 28
+    assert REGISTRY.profiles
     for profile in REGISTRY.profiles:
         live = plan_native_rx_pairing(
             profile.advertised_label,

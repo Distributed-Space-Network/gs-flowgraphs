@@ -162,17 +162,19 @@ class FixedSoftSyncFrameDecoder:
         capture_symbols: int,
         sync_threshold: float,
         decode_symbols: SoftDecoder,
+        hard_sync: bool = False,
     ) -> None:
         if capture_symbols <= 0:
             raise ValueError("capture_symbols must be positive")
         self._canonical = canonical
         self._capture_symbols = int(capture_symbols)
         self._decode_symbols = decode_symbols
+        self._hard_sync = hard_sync
         self._syncword_length = len(syncword)
         self._sync = StreamingSync(
             syncword,
             threshold=sync_threshold,
-            symbol_input=SymbolInput.SOFT_SYMBOLS,
+            symbol_input=SymbolInput.HARD_BITS if hard_sync else SymbolInput.SOFT_SYMBOLS,
             accept_inverted=True,
         )
         self._buffer = np.empty(0, dtype=np.float64)
@@ -197,7 +199,7 @@ class FixedSoftSyncFrameDecoder:
         if not self._buffer.size:
             self._buffer_base = self._total_seen
         self._buffer = np.concatenate((self._buffer, chunk))
-        matches = self._sync.push(chunk)
+        matches = self._sync.push(chunk > 0 if self._hard_sync else chunk)
         self._total_seen += chunk.size
         self._pending.extend(self._pending_from_match(match) for match in matches)
 

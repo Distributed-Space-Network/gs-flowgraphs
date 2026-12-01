@@ -119,6 +119,23 @@ def test_explicit_fsk_modulation_index_reaches_shared_demod_profile(monkeypatch)
     assert captured["profile"].mod_index == 0.75
 
 
+@pytest.mark.parametrize(("explicit", "expected"), [(None, 3.0), (2.5, 2.5)])
+def test_thybolt_uses_deviation_aware_fsk(monkeypatch, explicit, expected):
+    frontend = ModuleType("gnuradio_gfsk")
+    def connect(_tb, _src, _fs, profile, **kwargs):
+        assert profile.mod_index == expected
+        assert kwargs["adaptive_centering"] is False
+        return None, "soft"
+
+    frontend.connect_gfsk_demod = connect
+    frontend.connect_afsk_demod = frontend.connect_psk_demod = None
+    monkeypatch.setitem(sys.modules, "gnuradio_gfsk", frontend)
+    assert modem.build_demod(
+        "fsk", None, None, 48000, 2400, framing_labels=("Thybolt PDOT",),
+        mod_index=explicit, collect_hard=False,
+    ) == (None, "soft")
+
+
 @pytest.mark.parametrize("kind", ["fsk", "2fsk", "ffsk"])
 def test_plain_1k2_fsk_selects_satnogs_adaptive_frontend(monkeypatch, kind):
     captured = {}

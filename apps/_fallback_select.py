@@ -43,6 +43,11 @@ def grsat_live_enabled(environment: dict[str, str] | None = None) -> bool:
     env = os.environ if environment is None else environment
     return str(env.get("GS_GRSAT_LIVE", "")).strip() == "1"
 
+
+def native_live_enabled(environment: dict[str, str] | None = None) -> bool:
+    env = os.environ if environment is None else environment
+    return env.get("GS_NATIVE_FRAMING_LIVE", "").strip().lower() in {"1", "true", "yes", "on"}
+
 # The symbol rate reaches a flowgraph under different key names depending on the source:
 # gs-client's codec renames the SatNOGS ``baud`` field to ``symbol_rate_hz``, but a raw rfLink, a
 # hand-written params.json, or a future/other backend may carry ``baud``/``baudrate`` verbatim.

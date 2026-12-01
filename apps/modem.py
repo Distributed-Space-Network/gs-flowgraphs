@@ -155,6 +155,7 @@ def build_demod(
     mod_index: float | None = None,
     channel_bw_hz: float | None = None,
     collect_hard: bool = True,
+    framing_labels: tuple[str, ...] = (),
 ):
     """Build the GNU Radio demod chain for ``kind`` tapping ``src`` (already at the channel rate)
     and return ``(bit_sink, soft_tap)``: the hard-bit sink (``drain()`` → hard bits) and — for the
@@ -192,6 +193,8 @@ def build_demod(
 
     mod_index_value = None
     if spec.family == "fsk":
+        from native_framing.registry import fixed_formats_for, shared_fsk_default
+
         from gfsk_ax25 import endurosat  # noqa: PLC0415
 
         default_mod_index = (
@@ -199,7 +202,11 @@ def build_demod(
             if spec.kind in ("gmsk", "msk", "cpfsk", "cpm")
             else endurosat.LinkProfile().mod_index
         )
-        mod_index_value = default_mod_index if mod_index is None else float(mod_index)
+        formats = fixed_formats_for(framing_labels)
+        mod_index_value = (
+            shared_fsk_default(formats, default_mod_index)
+            if mod_index is None else float(mod_index)
+        )
         if not math.isfinite(mod_index_value) or not 0.0 < mod_index_value <= 10.0:
             raise ValueError("mod_index must be finite and within (0, 10]")
 
@@ -218,7 +225,10 @@ def build_demod(
         return connect_gfsk_demod(
             tb, src, sample_rate, profile, decimate=False, sdr_rate=sample_rate,
             channel_bw_hz=channel_bw_hz, collect_hard=collect_hard,
-            adaptive_centering=_use_satnogs_plain_fsk_frontend(
+            # The adaptive frontend filters at 0.625 baud. A wider explicit
+            # deviation needs the deviation-aware receiver to pass both tones.
+            adaptive_centering=(not formats or mod_index_value <= 1.25)
+            and _use_satnogs_plain_fsk_frontend(
                 spec.kind, sample_rate, profile.symbol_rate_hz,
             ),
         )

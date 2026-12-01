@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 import threading
 from collections.abc import Mapping
@@ -58,6 +59,7 @@ from native_framing import (
 )
 from native_framing.modem_matrix import RxExecution, plan_native_rx_pairing
 from native_framing.output import utc_from_sample_offset
+from native_framing.registry import fixed_formats_for, shared_fsk_default
 from native_framing.runtime_queue import BoundedQueue, require_lossless
 
 from gfsk_ax25 import gfsk
@@ -202,7 +204,6 @@ def decode_capture(
         raise ValueError("modulation must be a non-empty string")
     differential = _optional_bool("differential", differential, supplied_parameters)
     manchester = _optional_bool("manchester", manchester, supplied_parameters)
-    mod_index_value = _optional_float("mod_index", mod_index, supplied_parameters, 0.5)
     bt_value = _optional_float("bt", bt, supplied_parameters, 0.5)
     if not framings_to_try:
         return []
@@ -228,6 +229,12 @@ def decode_capture(
     if modulation_spec is None:
         raise ValueError(f"unknown post-pass modulation: {modulation_value!r}")
     binary_fsk = modulation_spec.family == "fsk" and modulation_spec.order == 2
+    formats = fixed_formats_for(framings_to_try) if native_evaluation and binary_fsk else ()
+    mod_index_value = _optional_float(
+        "mod_index", mod_index, supplied_parameters,
+        shared_fsk_default(formats, 0.5)
+        if mod_index is None and "mod_index" not in supplied_parameters else 0.5,
+    )
     binary_afsk = modulation_spec.family == "afsk"
     binary_psk = (
         modulation_spec.family == "psk"
@@ -251,6 +258,17 @@ def decode_capture(
     if not have_track:
         log.warning("iq_decode: no Doppler track — falling back to per-window CFO (best-effort)")
     win = max(1, int(sample_rate_hz * window_s))
+    if formats:
+        # Half-overlapping windows must contain the longest selected frame at every alignment.
+        symbols = max(spec.frame_symbols for spec in formats) + 1
+        minimum_window = 2 * math.ceil(symbols * sample_rate_hz / symbol_rate_hz)
+        if minimum_window > max(win, 8_388_608):
+            raise ValueError(
+                f"fixed-frame replay needs a {minimum_window}-sample window at these clocks; "
+                f"supply --window-s {math.ceil(minimum_window / sample_rate_hz)} "
+                "or channelize the recording first"
+            )
+        win = max(win, minimum_window)
     # Overlap windows by ~half so a frame straddling a window boundary is fully contained in the
     # next window (a non-overlapping sweep silently drops boundary frames). A seen-set dedups the
     # re-decoded overlap frames by (framing, payload) — a genuine exact-duplicate payload is also
@@ -609,6 +627,7 @@ def decode_capture_gnuradio(
         float(symbol_rate_hz),
         differential=parameters.get("differential"),
         mod_index=parameters.get("mod_index"),
+        framing_labels=labels if native_evaluation else (),
         channel_bw_hz=parameters.get("bandwidth_hz"),
         collect_hard=False,
     )
