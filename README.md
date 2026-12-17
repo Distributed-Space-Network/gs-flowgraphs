@@ -68,14 +68,26 @@ These profiles are RX-only and evaluation-gated.
 FEC, CRC and payload fields; the [Thybolt runbook](../docs/release-evidence/native-framing/thybolt.md)
 gives the installed-replay command and expected payload hash.
 
-## Offline CCSDS direct-broadcast replay
+## Offline CCSDS direct-broadcast replay and IQ generation
 
 `apps/iq_decode.py ccsds-psk --help` describes the evaluation-only coherent PSK path.
 Choose a link coding profile, not a spacecraft ID. It streams JSONL with 892-byte
 AOS transfer frames after exact sync and four-way RS validation. The
 [X-band replay guide](../docs/release-evidence/native-framing/ccsds-psk.md)
 lists tested sample rates, formats, attribution and expected results.
-This does not change automatic station reception or enable TX.
+
+`apps/iq_encode.py ccsds-psk --help` generates new, pulse-shaped IQ from a binary
+sequence of those 892-byte frames. Use the same profile and rates in both tools.
+For example, with the Metop-C link parameters and an existing `Frames.bin`:
+
+```bash
+/opt/gs-client/venv/bin/python /opt/gs-flowgraphs/bin/iq_encode.py ccsds-psk \
+  --native-evaluation --profile qpsk-rs --sample-rate 61000000 --symbol-rate 35000000 \
+  --input Frames.bin --output synthetic.cs16le --output-format cs16le
+```
+
+The output must be a new file. This constructs a downlink simulation, not a copy
+of the original RF capture. Neither command changes automatic reception or enables TX.
 
 ## Universal modem + framing (docs/08)
 

@@ -53,6 +53,7 @@ install(
     apps/flowgraph_runtime_check.py   # no-hardware installed dependency/deframer preflight
     apps/iq_views.py                 # post-pass PNG/CSV/SDF from a .cf32 (run by gs-client)
     apps/iq_decode.py                # post-pass decode of the non-live framings from a .cf32 (docs/13)
+    apps/iq_encode.py                # offline only: AOS transfer frames to baseband IQ
     apps/telemetry_preview.py        # derived, operator-only payload preview sidecar
   DESTINATION ${GS_APPS_INSTALL_DIR}
 )
