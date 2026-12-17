@@ -68,6 +68,15 @@ These profiles are RX-only and evaluation-gated.
 FEC, CRC and payload fields; the [Thybolt runbook](../docs/release-evidence/native-framing/thybolt.md)
 gives the installed-replay command and expected payload hash.
 
+## Offline CCSDS direct-broadcast replay
+
+`apps/iq_decode.py ccsds-psk --help` describes the evaluation-only coherent PSK path.
+Choose a link coding profile, not a spacecraft ID. It streams JSONL with 892-byte
+AOS transfer frames after exact sync and four-way RS validation. The
+[X-band replay guide](../docs/release-evidence/native-framing/ccsds-psk.md)
+lists tested sample rates, formats, attribution and expected results.
+This does not change automatic station reception or enable TX.
+
 ## Universal modem + framing (docs/08)
 
 Beyond gr-satellites, the engine is a **three-registry composer** whose target is documented

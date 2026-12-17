@@ -831,10 +831,50 @@ def _load_framing_parameters(raw_json: str) -> dict[str, object]:
     return value
 
 
+def _ccsds_psk_main(argv: list[str]) -> int:
+    """Explicit, stdout-only evaluation. No station artifacts or default changes."""
+    from native_framing.ccsds_psk import FORMATS, PROFILES, replay
+
+    p = argparse.ArgumentParser(
+        prog="iq_decode ccsds-psk",
+        description="Replay uncompressed PSK direct broadcasts as RS-verified AOS JSONL.",
+    )
+    p.add_argument("--native-evaluation", required=True, action="store_true")
+    p.add_argument("--profile", required=True, choices=PROFILES)
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--input-format", choices=FORMATS, required=True)
+    p.add_argument("--sample-rate", type=float, required=True, help="complex samples/s")
+    p.add_argument("--symbol-rate", type=float, required=True, help="on-air symbols/s")
+    p.add_argument("--capture-start-unix-s", type=float, default=0.0)
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+    count = 0
+    try:
+        for record in replay(
+            args.input,
+            sample_rate=args.sample_rate,
+            symbol_rate=args.symbol_rate,
+            profile=args.profile,
+            input_format=args.input_format,
+            capture_start_unix_s=args.capture_start_unix_s,
+        ):
+            print(json.dumps(record, separators=(",", ":"), sort_keys=True))
+            count += 1
+    except (ValueError, OSError, OverflowError) as exc:
+        log.error("CCSDS PSK replay failed: %s", exc)
+        return 1
+    log.info("CCSDS PSK: %d RS-verified AOS frame(s) from %s", count, args.input.name)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["ccsds-psk"]:
+        return _ccsds_psk_main(argv[1:])
     p = argparse.ArgumentParser(
         prog="iq_decode",
         description="Post-pass decode of a recorded .cf32 with the non-live (CRC-gated) framings.",
+        epilog="For PSK direct broadcasts use: iq_decode ccsds-psk --help",
     )
     p.add_argument("--input", required=True, help="path to the .cf32 capture")
     p.add_argument("--sample-rate", type=float, required=True, help="capture sample rate, Hz")
