@@ -17,6 +17,7 @@ import os
 import re
 import socket
 import struct
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -543,6 +544,13 @@ def _set_ipv4_do_not_fragment(sock: socket.socket) -> None:
             # Windows IP_DONTFRAGMENT; Python does not expose the constant on
             # every supported Windows build.
             sock.setsockopt(socket.IPPROTO_IP, 14, 1)
+            return
+        if sys.platform == "darwin":
+            # Darwin netinet/in.h: IP_DONTFRAG is not exported by all Python builds.
+            option = getattr(socket, "IP_DONTFRAG", 28)
+            sock.setsockopt(socket.IPPROTO_IP, option, 1)
+            if sock.getsockopt(socket.IPPROTO_IP, option) != 1:
+                raise DifiTransportError("kernel did not enable IPv4 do-not-fragment policy")
             return
         mtu_discover = getattr(socket, "IP_MTU_DISCOVER", None)
         pmtudisc_do = getattr(socket, "IP_PMTUDISC_DO", None)

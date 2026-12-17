@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import socket
 import time
+from unittest.mock import Mock
 
 import pytest
 
+from difi import transport
 from difi.codec import DataPacket, Timestamp, TimestampType, encode_packet
 from difi.transport import (
     BoundedUdpReceiver,
@@ -20,6 +22,23 @@ from difi.transport import (
 )
 
 _HOST = "127.0.0.1"
+
+
+def test_darwin_requires_verified_do_not_fragment(monkeypatch) -> None:
+    monkeypatch.setattr(transport, "sys", Mock(platform="darwin"))
+    monkeypatch.setattr(transport, "os", Mock(name="posix"))
+    monkeypatch.delattr(socket, "IP_DONTFRAG", raising=False)
+    sock = Mock(spec=socket.socket)
+    sock.getsockopt.return_value = 1
+    transport._set_ipv4_do_not_fragment(sock)
+    sock.setsockopt.assert_called_once_with(socket.IPPROTO_IP, 28, 1)
+    sock.getsockopt.assert_called_once_with(socket.IPPROTO_IP, 28)
+    sock.getsockopt.return_value = 0
+    with pytest.raises(DifiTransportError, match="did not enable"):
+        transport._set_ipv4_do_not_fragment(sock)
+    sock.setsockopt.side_effect = OSError("unsupported")
+    with pytest.raises(DifiTransportError, match="failed to require"):
+        transport._set_ipv4_do_not_fragment(sock)
 
 
 class _Clock:
